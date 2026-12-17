@@ -100,3 +100,52 @@ Hard checks to unit-test: groups ≤ slots; ≤1 per (dep,pkg); every upgrade st
 
 ## 7. Layout
 Keep single-file `app.py` or split `versions.py` (comparators), `planner.py`, `dashboard.py` if easier. Dockerfile/RUN.md unchanged. Do not touch `stage-1/`.
+
+---
+# Stage 3 design delta (stage-1/2 design above still applies)
+
+## 1. Requirements
+- Release record: `{ecosystem, package, version, day, requires}`; `requires` = list of `{package, range:{introduced,fixed}}` as published; also keep a parsed form `req_parsed[release] = [(pkg_name, low_key|None, high_key|None)]` for fast checks. Validation in `do_releases.fields`: `need_object(body, (...), ("ecosystem","requires"))`; `requires` list ≤ 10; entries `need_object(e, ("package","range"))`; range via the same helper as advisory ranges (both keys required, introduced < fixed); name != own package; no duplicate names. Journal op `release` carries `requires`.
+- `requirement(dep, A) -> list` = parsed requires of the release of A's running version (same-version lookup `releases[(eco,A)][order]`).
+- Helpers per deployment context (`ctx(dep, assign)` where `assign` maps pkg-key → new (order, text) for a hypothetical set; final running map `R' = running overlaid with assign`):
+  - `requires_of(p)` = listed requirements of release(p, R'[p]) (all in same ecosystem as p).
+  - `holds(req, R')` = `R'.get((eco, req.pkg))` exists and low ≤ v < high.
+  - `violations(assign)` = for every p in R' with requires: for each req of p: enforced iff p ∈ assign OR (eco,req.pkg) ∈ assign; violated iff not holds. (Requirements between two non-upgraded packages are ignored.) Valid ⇔ no violations.
+
+## 2. `via` (state-time function of the package set)
+For a deployment's running map R (pkg-key → release): edges `A → B` iff A's release lists B and B ∈ R (listing only; range irrelevant). `required = {B}` over all edges; top = R − required. For an exposure package E: reverse-BFS from E over predecessors with a visited set; `via = sorted(name for p in reached if p in top)` (reached includes E itself). Cycles with no top ⇒ []. Compute `via_of(R)` once per scan for packages that have open exposures; refresh the `via` of every open exposure of that deployment on every scan (not just the scanned package). Same-ecosystem only, so names are enough; sort by name string.
+
+## 3. History / `as_of`
+Keep the current structures and ADD append-only histories (all appended inside the `apply_*` functions so journal replay rebuilds them; `dump()/load()` include them):
+- `dep_attr_hist[dep] = [(day, criticality, windows)]` — first entry `(0, reset values)`; appended on each change.
+- `dep_scan_hist[dep] = [(day, packages_tuple, last_scan_day)]` — appended on each scan; `packages_tuple` of shared interned `(eco, pkg, text)` tuples in output order. Initial: none (⇒ packages [] and last_scan_day null).
+- Exposure EPISODES: `episodes[(dep, adv)] = [ {opened_day, closed_day|None, fix_by, states:[(day, version_text, via_tuple)]} ]`. The current open exposure is the last episode with `closed_day is None`; `exposures[dep][adv]` keeps pointing at that episode dict. Open ⇒ new episode (+ first state). Scan keeping it open ⇒ append `(day, text, via)` if text or via changed. Close ⇒ `closed_day = scan day`.
+- Lookup at end of day t: attr/scan hist via `bisect_right(days, t) - 1` (last entry with day ≤ t; same-day entries ⇒ the last one). Episode visible iff `opened_day ≤ t and (closed_day is None or t < closed_day)` (so open+close the same day is invisible, reopen on the same day creates a separate visible episode); its state = last with state_day ≤ t.
+- `as_of` view functions: `exposures_at(t)` iterating sorted keys `(dep, adv)` (maintain a sorted list of all keys ever opened; bisect for `after`; early stop at limit+1; filter team/deployment/ecosystem as today), `summary_at(t)`, `deployment_at(dep, t)`. Weight at t: `crit_at(dep,t) × severity × (10 if exploited_day is not None and exploited_day ≤ t) × (5 if t > fix_by)`. `exploited` flag = `exploited_day ≤ t`; `overdue` = `t > fix_by`.
+- Parameter parsing: `as_of` text → `isascii() and isdigit()` → int; must be `floor ≤ t ≤ highest` (state field `floor`, 0 by default). Errors 422. Order in `/exposures`: 404 deployment → limit → after → ecosystem → as_of. `/summary` and `/deployments/{id}`: after 401/403/404, only as_of.
+- Memory: intern `(eco,pkg,text)` tuples; histories grow only with scans/changes (scans are sent on change only).
+
+## 4. Export / import
+- `FORMAT_V3 = "exposure-state/3"` with histories, episodes, `floor`; accept `/1`, `/2`, `/3` (sha256 check on each doc's own state first).
+- Migration `/2 → internal`: releases get `requires: []`; every open exposure becomes an episode `{opened_day, closed_day None, fix_by, states:[(opened_day, version, via=[pkg])]}`; `dep_attr_hist = [(0, current)]`, `dep_scan_hist = [(0, packages, last_scan_day)]` if scanned; `floor = doc.day`. `/1` first goes through the existing v1→v2 migration then the same. Stored idempotent responses are copied verbatim.
+- Journal `import` record = `st.dump()` (v3) so restart restores floor and history.
+
+## 5. Planner with joint closure sets
+Terms: per deployment D (eligible: window today, not frozen), `running` map, `plan_assign[D]` = upgrades already chosen for D this plan (starts empty). A SET S = extra upgrades (pkg → (order, text)); the final per-D assignment is `plan_assign[D] ∪ S` and MUST satisfy `violations == []` (T11) with ≤1 upgrade per package and all versions released, non-yanked, strictly newer than running.
+1. Candidate versions per package: ALL released non-yanked versions newer than running (≤ ~30). (Do NOT use only advisory-segment representatives: the right version may be an older member of a segment, e.g. libz 1.1.0 not 2.0.0.) Group by identical (listed-requirements fingerprint, advisory-cover set, which clients' ranges accept it) to prune equivalent versions.
+2. Seeds: for each D, each package P with open exposures, each candidate v that closes ≥1 exposure of P (outside the advisory's ranges).
+3. Completion (minimal valid set containing the seed): DFS / iterative deepening on |S|, bound |S| ≤ min(remaining slots_needed, 6). Start `assign = plan_assign[D] ∪ {P:v}`; while violations: take one violation (C requires B, range ρ); branch: (a) upgrade B (if run, not yet assigned) to any candidate version inside ρ; (b) upgrade C (if not yet assigned) to any candidate version whose release does not list B or lists B with a range containing B's final version; if neither option exists ⇒ dead branch. Memoise visited assignments; cap nodes per seed (e.g. 5000) and total time (~0.4 s); a requirement of an upgraded package on a package D does not run is unfixable (dead).
+4. Slot cost of S given already-chosen groups: non-plain upgrades cost 1 per NEW (eco, pkg, version-order) group (0 when the group is already in the plan); each plain upgrade costs 1. A set is feasible iff cost ≤ remaining slots.
+5. Value of S = Σ avoided exposure weight over the horizon (stage-1/2 score) for exposures closed by `plan_assign ∪ S` minus weight of exposures opened by the new versions (all upgraded packages, including completion packages). Pick greedily by value per new slot (ties: lower deployment_id, package), lazy re-evaluation after each pick (costs shrink as groups become shared; plan_assign[D] changes invalidate D's candidates). Continue while remaining slots > 0 and ANY feasible closing set exists (rule 4), including negative-value ones last. After slots hit 0, add free riders: closing members of already-taken groups whose set would cost 0 and stays valid.
+6. Before responding, re-validate every deployment's final upgrade set with `violations()` and window/frozen/yank/newer checks; drop a set (and everything unsafe) if it fails — never emit an invalid plan.
+7. Rule-4 test: brute force on small random worlds (≤4 packages, ≤4 versions, ≤3 deployments): for every plan with slots_taken < slots, enumerate all valid sets per deployment and assert none closes an exposure within the remaining slots.
+
+## 6. Check order for new/changed endpoints
+- `POST /releases`: 401 → 403 → body (incl. requires validation) 422 → key replay/reuse → stale_time → already_released.
+- `GET /exposures`: 401 → 403 → deployment_id 404 → limit 422 → after 422 → ecosystem 422 → as_of 422 (as_of range depends on current highest day and floor).
+- `GET /summary`: 401 → 403 → as_of 422. `GET /deployments/{id}`: 401 → 403 → path 404 (team: other's 404) → as_of 422.
+
+## 7. Judgement calls / ambiguities (flag to Reviewer)
+- `via` follows LISTED requirements (REQUIRES), not only holding ones; top-level likewise.
+- A requirement naming a package the deployment does not run makes any upgrade set containing the requiring package invalid.
+- `as_of` floor also applied to a stage-1 import. `as_of` accepts digit strings with leading zeros (same parser as `limit`).
