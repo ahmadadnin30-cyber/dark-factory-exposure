@@ -628,11 +628,11 @@ def make_plan(st: State, day: int, slots: int) -> list:
                 new = sum(crit * st.advisories[a]["severity"]
                           * sum(factor(a, j) for j in range(gap))
                           for a in cover if a not in exposed)
-                key = (gain - new, any(a not in cover for a in exposed), t)
+                key = (any(a not in cover for a in exposed), gain - new, t)
                 if best is None or key > best:
                     best = key
             if closable:
-                ranked.append((-best[0], dep_id, package, best[2]))
+                ranked.append((-best[1], dep_id, package, best[2]))
     ranked.sort()
     return [{"deployment_id": d, "package": p, "version": vstr(t)}
             for _, d, p, t in ranked[:slots]]

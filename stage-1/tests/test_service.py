@@ -489,6 +489,13 @@ class Plans(Base):
         up = self.plan(2, 1)["upgrades"]
         self.assertEqual(up[0]["deployment_id"], "d3")
 
+    def test_a_closing_upgrade_outranks_a_non_closing_one(self):
+        self.libz()                       # 1.0.0 runs, A1 covers 1.0.0 to 1.2.0
+        self.ok(self.s.post("/advisories", dict(A1, advisory_id="B", severity=99,
+                ranges=[{"introduced": "1.2.0", "fixed": None}]), FEED), 201)
+        up = self.plan(0, 3)["upgrades"]   # 1.1.0 closes nothing; 1.2.0 closes A1, opens B
+        self.assertEqual(up, [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}])
+
     def test_no_closing_release_means_no_upgrade(self):
         self.ok(self.release("libz", "1.0.0"), 201)
         self.ok(self.s.post("/deployments/d1/scans", {"day": 0, "packages": [
