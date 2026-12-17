@@ -834,6 +834,7 @@ def make_plan(st: State, day: int, slots: int) -> list:
 
     upgrades: list = []
     left = slots
+    taken: set = set()      # (group, version order) bundles already in the plan: one slot each
     for phase in (1, 2):
         heap = []
         for gid in groups:
@@ -846,12 +847,14 @@ def make_plan(st: State, day: int, slots: int) -> list:
             found = best(gid, phase)
             if not found:
                 continue
-            _, _, text, members = found
+            _, t, text, members = found
+            if (gid, t) not in taken:
+                taken.add((gid, t))
+                left -= 1
             for pair in members:
                 pair[3] = True
                 upgrades.append({"deployment_id": pair[0], "ecosystem": pair[1][0],
                                  "package": pair[1][1], "version": text})
-            left -= 1
             again = best(gid, phase)
             if again:
                 heapq.heappush(heap, (-again[0], gid))
@@ -1212,11 +1215,11 @@ class App:
         -> state. Everything from the repeat check on is recorded under the key."""
         body = parse_json(raw)
         args = fields(body)
-        if before_key:
-            before_key(args)
         key = headers.get("Idempotency-Key")
         if key is None or not 1 <= len(key) <= IDEM_KEY_MAX or not key.isprintable():
             raise invalid("Idempotency-Key must be 1 to 200 characters")
+        if before_key:
+            before_key(args)
         canon = canonical(body)
         seen = self.st.idem.get(caller, {}).get(key)
         if seen:

@@ -307,6 +307,32 @@ class Plans(Ecosystems):
         self.assertEqual(self.plan(0, 1)["upgrades"], [
             {"deployment_id": "d1", "ecosystem": "heron", "package": "libz", "version": "2.0"}])
 
+    def test_a_slot_taken_twice_in_the_search_is_charged_once(self):
+        """Phase 1 takes (P, 1.1) for d1; d2 only closes there at a loss and joins in phase 2
+        on the same slot, which must not use up the second slot that Q needs."""
+        everyday = list(range(7))
+        self.s.reset(dict(FLEET, deployments=[
+            {"deployment_id": d, "team_id": "t1", "criticality": 1, "windows": everyday}
+            for d in ("d1", "d2", "d3")]))
+        for pkg, versions in (("libp", ("1.0", "1.0.5", "1.1")), ("libq", ("1.0", "1.1"))):
+            for v in versions:
+                self.ok(self.rel("heron", pkg, v), 201)
+
+        def adv(aid, pkg, low, high, sev):
+            body = {"advisory_id": aid, "ecosystem": "heron", "package": pkg, "severity": sev,
+                    "likelihood": 0, "day": 0, "ranges": [{"introduced": low, "fixed": high}]}
+            self.ok(self.s.post("/advisories", body, FEED), 201)
+        self.ok(self.scan("d1", 0, ("heron", "libp", "1.0.5")))
+        self.ok(self.scan("d2", 0, ("heron", "libp", "1.0")))
+        self.ok(self.scan("d3", 0, ("heron", "libq", "1.0")))
+        adv("A1", "libp", None, "1.1", 10)
+        adv("B", "libp", "1.0.5", None, 20)
+        adv("QA", "libq", None, "1.1", 10)
+        adv("QB", "libq", "1.1", None, 90)
+        up = self.plan(0, 2)["upgrades"]
+        self.assertEqual([(u["deployment_id"], u["package"], u["version"]) for u in up],
+                         [("d1", "libp", "1.1"), ("d2", "libp", "1.1"), ("d3", "libq", "1.1")])
+
     def test_yank(self):
         for v in ("1.0.0", "1.1.0", "1.2.0"):
             self.ok(self.rel("wren", "libz", v), 201)
@@ -349,6 +375,8 @@ class Plans(Ecosystems):
                     dict(body, until=0, **{"from": 1}), dict(body, x=1),
                     {k: v for k, v in body.items() if k != "until"}):
             self.err(self.s.post("/freezes", bad, OPS), 422, "validation_failed")
+        self.err(self.s.call("POST", "/freezes", dict(body, deployment_id="zz"), OPS), 422,
+                 "validation_failed")                # a missing key is checked before the 404
         self.err(self.s.post("/freezes", body, FEED), 403, "forbidden")
         self.err(self.s.post("/freezes", body, SCANNER), 403, "forbidden")
         self.assertEqual(self.plan(0, 9)["upgrades"], [])       # d1 frozen, d2 frozen
