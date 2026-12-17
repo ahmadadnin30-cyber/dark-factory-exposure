@@ -310,8 +310,8 @@ class Exposures(Base):
     def test_open_close_reopen(self):
         self.libz()
         e = self.exposures()["exposures"]
-        self.assertEqual(e, [{"deployment_id": "d1", "advisory_id": "A1", "package": "libz",
-                              "version": "1.0.0", "opened_day": 0, "fix_by": 30,
+        self.assertEqual(e, [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain",
+                              "package": "libz", "version": "1.0.0", "opened_day": 0, "fix_by": 30,
                               "exploited": False, "overdue": False}])
         self.ok(self.s.post("/deployments/d1/scans", {"day": 4, "packages": [
             {"package": "libz", "version": "1.2.0"}]}, SCANNER))
@@ -421,7 +421,7 @@ class Plans(Base):
         self.libz()
         plan = self.plan(0, 5)
         self.assertEqual(plan, {"day": 0, "slots": 5, "upgrades": [
-            {"deployment_id": "d1", "package": "libz", "version": "1.2.0"}]})
+            {"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.2.0"}]})
         self.err(self.s.post("/plans", {"day": 0, "slots": 1}, OPS), 409, "already_planned")
         self.assertEqual(self.exposures()["exposures"][0]["version"], "1.0.0")  # rule 1
         self.assertEqual(self.ok(self.s.get("/deployments/d1", OPS))["deployment"]
@@ -441,7 +441,7 @@ class Plans(Base):
         self.ok(self.s.post("/advisories", dict(A1, advisory_id="A2", severity=10,
                 ranges=[{"introduced": None, "fixed": "1.1.0"}]), FEED), 201)
         up = self.plan(0, 9)["upgrades"]
-        self.assertEqual(up, [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}])
+        self.assertEqual(up, [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.2.0"}])
 
     def test_does_not_step_into_a_worse_range(self):
         self.libz()
@@ -449,7 +449,7 @@ class Plans(Base):
         self.ok(self.s.post("/advisories", dict(A1, advisory_id="B", severity=99,
                 ranges=[{"introduced": "1.2.0", "fixed": "1.3.0"}]), FEED), 201)
         up = self.plan(0, 9)["upgrades"]
-        self.assertEqual(up, [{"deployment_id": "d1", "package": "libz", "version": "1.3.0"}])
+        self.assertEqual(up, [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.3.0"}])
 
     def test_slots_are_filled_and_ranked(self):
         # d2 runs every day, d1 only on days 0 and 3, d3 only on day 2
@@ -476,7 +476,7 @@ class Plans(Base):
                 {"package": "libz", "version": "1.0.0"}]}, SCANNER))
         self.ok(self.s.post("/advisories", A1, FEED), 201)
         one = self.plan(0, 1)["upgrades"]
-        self.assertEqual(one, [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}])
+        self.assertEqual(one, [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.2.0"}])
 
     def test_rarely_windowed_deployment_goes_first(self):
         # d3 (crit 5) only has day 2; d2 (crit 1) has every day. Same advisory, one slot.
@@ -494,7 +494,7 @@ class Plans(Base):
         self.ok(self.s.post("/advisories", dict(A1, advisory_id="B", severity=99,
                 ranges=[{"introduced": "1.2.0", "fixed": None}]), FEED), 201)
         up = self.plan(0, 3)["upgrades"]   # 1.1.0 closes nothing; 1.2.0 closes A1, opens B
-        self.assertEqual(up, [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}])
+        self.assertEqual(up, [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": "1.2.0"}])
 
     def test_no_closing_release_means_no_upgrade(self):
         self.ok(self.release("libz", "1.0.0"), 201)

@@ -1,11 +1,11 @@
-# Exposure, stage 1: build and run
+# Exposure, stage 2: build and run
 
 Needs only Docker. The service uses the Python standard library; nothing is fetched at run
 time and nothing needs configuring by hand.
 
 ```sh
-docker build -t exposure-stage-1 . \
-  && docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage-1
+docker build -t exposure-stage-2 . \
+  && docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure-stage-2
 ```
 
 Then `curl http://127.0.0.1:8080/health` answers `200 {"status":"ok"}`.
@@ -14,6 +14,8 @@ Then `curl http://127.0.0.1:8080/health` answers `200 {"status":"ok"}`.
 - State is kept in `/data` (`DATA_DIR` to change it) in an append-only journal that is
   fsynced before each response, so it survives `docker restart` and `kill -9`. Mount a volume
   there, as above, to keep it past the container's removal.
+- The ops dashboard is at `http://127.0.0.1:8080/dashboard` (served by the service itself, no
+  external assets; enter the ops token and press Open).
 - The service starts empty. `POST /_test/reset` loads a fleet; see the stage spec.
 
 Tests (need Python 3.12 on the host, no other dependencies):

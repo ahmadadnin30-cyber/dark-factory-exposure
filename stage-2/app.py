@@ -1,4 +1,4 @@
-"""Exposure service, stage 1.
+"""Exposure service, stage 2: ecosystems, shared slots, yanks, freezes, the dashboard.
 
 One process, standard library only. All state lives in memory behind one lock and is made
 durable by an append-only journal: a mutation is applied in memory, queued on the journal
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -20,10 +21,97 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-FORMAT = "exposure-state/1"
+FORMAT = "exposure-state/2"
+FORMAT_V1 = "exposure-state/1"
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+LONGEST = 64
+
+_N = r"(?:0|[1-9][0-9]{0,8})"
+_PLAIN = re.compile(rf"({_N})\.({_N})\.({_N})")
+_WREN = re.compile(rf"({_N})\.({_N})\.({_N})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+                   r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+_HERON = re.compile(rf"(?:({_N})!)?({_N}(?:\.{_N}){{0,4}})(?:(a|b|rc)({_N})|\.(post|dev)({_N}))?")
+_CRANE = re.compile(rf"(?:({_N}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?")
+_NUMBER = re.compile(_N)
+_RANK = {"dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, "post": 5}
+
+
+# ---- versions ---------------------------------------------------------------------------
+
+def _plain(text: str):
+    found = _PLAIN.fullmatch(text)
+    return tuple(int(p) for p in found.groups()) if found else None
+
+
+def _wren(text: str):
+    found = _WREN.fullmatch(text)
+    if not found:
+        return None
+    core = tuple(int(n) for n in found.groups()[:3])
+    if found[4] is None:
+        return core, 1, ()
+    ids = []
+    for ident in found[4].split("."):
+        if ident.isdigit():
+            if not _NUMBER.fullmatch(ident):
+                return None
+            ids.append((1, int(ident)))
+        else:
+            ids.append((0, ident))
+    return core, 0, tuple(ids)
+
+
+def _heron(text: str):
+    found = _HERON.fullmatch(text)
+    if not found:
+        return None
+    epoch, release, pre, pre_n, other, other_n = found.groups()
+    numbers = [int(n) for n in release.split(".")]
+    while numbers and numbers[-1] == 0:
+        numbers.pop()
+    kind, n = (pre, pre_n) if pre else (other, other_n)
+    return int(epoch or 0), tuple(numbers), _RANK[kind], int(n or 0)
+
+
+def _crane_char(c: str) -> int:
+    """`~` is older than the end of a run, which is older than letters, then `.`, then `+`."""
+    return {"~": -1, ".": 300, "+": 301}.get(c, ord(c))
+
+
+_CRANE_END = ((0,), 0)
+
+
+def _crane_part(text: str) -> tuple:
+    runs = [((*map(_crane_char, letters), 0), int(digits or 0))
+            for letters, digits in re.findall(r"([^0-9]*)([0-9]*)", text) if letters or digits]
+    return (*runs, _CRANE_END)
+
+
+def _crane(text: str):
+    found = _CRANE.fullmatch(text)
+    if not found or re.search(r"[0-9]{10}", text):
+        return None
+    epoch, upstream, revision = found.groups()
+    return int(epoch or 0), _crane_part(upstream), _crane_part(revision or "0")
+
+
+_PARSERS = {"plain": _plain, "wren": _wren, "heron": _heron, "crane": _crane}
+_orders: dict = {}
+
+
+def vorder(ecosystem: str, text):
+    """What a version of `ecosystem` sorts by, or None when `text` is not such a version.
+    Two versions are the same version exactly when their orders are equal."""
+    if not isinstance(text, str) or len(text) > LONGEST or not text.isascii():
+        return None
+    key = (ecosystem, text)
+    if key not in _orders:
+        if len(_orders) > 200000:
+            _orders.clear()
+        _orders[key] = _PARSERS[ecosystem](text)
+    return _orders[key]
 
 
 # ---- errors and validation --------------------------------------------------------------
@@ -46,22 +134,18 @@ def is_int(x) -> bool:
     return type(x) is int
 
 
-def vparse(text):
-    """A version as a tuple of ints, or None when `text` is not a version."""
-    if not isinstance(text, str):
-        return None
-    found = VERSION_RE.fullmatch(text)
-    return tuple(int(p) for p in found.groups()) if found else None
+def need_ecosystem(body: dict) -> str:
+    if "ecosystem" not in body:
+        return "plain"
+    if not isinstance(body["ecosystem"], str) or body["ecosystem"] not in ECOSYSTEMS:
+        raise invalid("unknown ecosystem")
+    return body["ecosystem"]
 
 
-def vstr(t) -> str:
-    return f"{t[0]}.{t[1]}.{t[2]}"
-
-
-def need_version(x):
-    t = vparse(x)
+def need_version(ecosystem: str, x):
+    t = vorder(ecosystem, x)
     if t is None:
-        raise invalid("not a version")
+        raise invalid(f"not a {ecosystem} version")
     return t
 
 
@@ -125,11 +209,23 @@ def parse_json(raw: bytes):
         raise invalid("body is not valid JSON") from None
 
 
+def kname(key: tuple) -> str:
+    return f"{key[0]}/{key[1]}"
+
+
+def kparse(text: str) -> tuple:
+    eco, _, package = text.partition("/")
+    if eco not in ECOSYSTEMS or not PACKAGE_RE.fullmatch(package):
+        raise ValueError("package key")
+    return eco, package
+
+
 # ---- the state --------------------------------------------------------------------------
 
 class State:
     """Everything the service knows. `apply_*` are the only mutators; each is deterministic
-    given its arguments, so the journal can replay them."""
+    given its arguments, so the journal can replay them. A package is a key (ecosystem, name);
+    a version is its order key, and the text as first written is kept beside it."""
 
     def __init__(self):
         self.config = None          # the reset body
@@ -137,12 +233,13 @@ class State:
         self.current: dict = {}     # caller id -> its token
         self.held: set = set()      # every token ever held
         self.deployments: dict = {}
-        self.releases: dict = {}    # package -> {version: day}
-        self.versions: dict = {}    # package -> sorted list of version tuples
+        self.releases: dict = {}    # key -> {order: [text, day]}
+        self.yanks: dict = {}       # key -> {order: day}
         self.advisories: dict = {}
-        self.by_package: dict = {}  # package -> [advisory ids]
-        self.runs: dict = {}        # package -> {deployment id: version tuple}
+        self.by_package: dict = {}  # key -> [advisory ids]
+        self.runs: dict = {}        # key -> {deployment id: order}
         self.exposures: dict = {}   # deployment id -> {advisory id: exposure}
+        self.freezes: dict = {}     # deployment id -> [[from, until, day]]
         self.plans: dict = {}       # day -> plan
         self.day = 0
         self.idem: dict = {}        # caller id -> {key: [path, canon, status, response]}
@@ -181,7 +278,8 @@ class State:
             self._order = sorted((d, a) for d, held in self.exposures.items() for a in held)
         return self._order
 
-    def covers(self, advisory: dict, t: tuple) -> bool:
+    @staticmethod
+    def covers(advisory: dict, t: tuple) -> bool:
         for low, fixed in advisory["_r"]:
             if (low is None or t >= low) and (fixed is None or t < fixed):
                 return True
@@ -190,6 +288,13 @@ class State:
     def fix_by(self, advisory_id: str, opened: int) -> int:
         return opened + band(self.advisories[advisory_id]["severity"])
 
+    def frozen(self, dep_id: str, day: int) -> bool:
+        return any(a <= day <= b for a, b, _ in self.freezes.get(dep_id, ()))
+
+    def released_text(self, key: tuple, order) -> str | None:
+        found = self.releases.get(key, {}).get(order)
+        return found[0] if found else None
+
     # -- mutators ---------------------------------------------------------------------
 
     def raise_day(self, day: int) -> None:
@@ -197,31 +302,45 @@ class State:
             self.day = day
 
     def apply_release(self, a: dict) -> None:
-        by_version = self.releases.setdefault(a["package"], {})
-        by_version[a["version"]] = a["day"]
-        bisect.insort(self.versions.setdefault(a["package"], []), vparse(a["version"]))
+        key = (a.get("ecosystem", "plain"), a["package"])
+        self.releases.setdefault(key, {})[vorder(key[0], a["version"])] = [a["version"], a["day"]]
+        self.raise_day(a["day"])
+
+    def apply_yank(self, a: dict) -> None:
+        key = (a.get("ecosystem", "plain"), a["package"])
+        self.yanks.setdefault(key, {})[vorder(key[0], a["version"])] = a["day"]
+        self.raise_day(a["day"])
+
+    def apply_freeze(self, a: dict) -> None:
+        self.freezes.setdefault(a["deployment_id"], []).append(
+            [a["from"], a["until"], a["day"]])
         self.raise_day(a["day"])
 
     def apply_advisory(self, a: dict) -> None:
-        adv = {"advisory_id": a["advisory_id"], "package": a["package"],
+        key = (a.get("ecosystem", "plain"), a["package"])
+        adv = {"advisory_id": a["advisory_id"], "ecosystem": key[0], "package": a["package"],
                "ranges": a["ranges"], "severity": a["severity"],
                "likelihood": a["likelihood"], "published_day": a["day"],
                "exploited_day": None}
         self.attach(adv)
         self.advisories[adv["advisory_id"]] = adv
-        self.by_package.setdefault(adv["package"], []).append(adv["advisory_id"])
-        for dep_id, t in self.runs.get(adv["package"], {}).items():
+        self.by_package.setdefault(key, []).append(adv["advisory_id"])
+        for dep_id, t in self.runs.get(key, {}).items():
             if self.covers(adv, t):
-                self.open_exposure(dep_id, adv["advisory_id"], adv["package"], t, a["day"])
+                self.open_exposure(dep_id, adv["advisory_id"], key,
+                                   self.deployments[dep_id]["packages"][key], a["day"])
         self.raise_day(a["day"])
 
     @staticmethod
     def attach(adv: dict) -> None:
-        adv["_r"] = [(vparse(r["introduced"]), vparse(r["fixed"])) for r in adv["ranges"]]
+        eco = adv["ecosystem"]
+        adv["_r"] = [(None if r["introduced"] is None else vorder(eco, r["introduced"]),
+                      None if r["fixed"] is None else vorder(eco, r["fixed"]))
+                     for r in adv["ranges"]]
 
-    def open_exposure(self, dep_id, advisory_id, package, t, day) -> None:
+    def open_exposure(self, dep_id, advisory_id, key, text, day) -> None:
         self.exposures.setdefault(dep_id, {})[advisory_id] = {
-            "package": package, "version": vstr(t), "opened_day": day,
+            "key": key, "version": text, "opened_day": day,
             "fix_by": self.fix_by(advisory_id, day)}
         self._order = None
 
@@ -232,26 +351,29 @@ class State:
     def apply_scan(self, a: dict) -> None:
         dep_id, day = a["deployment_id"], a["day"]
         dep = self.deployments[dep_id]
-        for package in dep["packages"]:
-            self.runs.get(package, {}).pop(dep_id, None)
-        dep["packages"] = {p["package"]: p["version"] for p in a["packages"]}
+        for key in dep["packages"]:
+            self.runs.get(key, {}).pop(dep_id, None)
+        packages = {}
+        for p in a["packages"]:
+            packages[(p.get("ecosystem", "plain"), p["package"])] = p["version"]
+        dep["packages"] = packages
         dep["last_scan_day"] = day
         holding = {}
-        for package, version in dep["packages"].items():
-            t = vparse(version)
-            self.runs.setdefault(package, {})[dep_id] = t
-            for advisory_id in self.by_package.get(package, ()):
+        for key, text in packages.items():
+            t = vorder(key[0], text)
+            self.runs.setdefault(key, {})[dep_id] = t
+            for advisory_id in self.by_package.get(key, ()):
                 if self.covers(self.advisories[advisory_id], t):
-                    holding[advisory_id] = (package, t)
+                    holding[advisory_id] = (key, text)
         held = self.exposures.setdefault(dep_id, {})
         for advisory_id in [x for x in held if x not in holding]:
             del held[advisory_id]
             self._order = None
-        for advisory_id, (package, t) in holding.items():
+        for advisory_id, (key, text) in holding.items():
             if advisory_id in held:
-                held[advisory_id]["version"] = vstr(t)
+                held[advisory_id]["version"] = text
             else:
-                self.open_exposure(dep_id, advisory_id, package, t, day)
+                self.open_exposure(dep_id, advisory_id, key, text, day)
         if not held:
             self.exposures.pop(dep_id, None)
         self.raise_day(day)
@@ -283,21 +405,22 @@ class State:
         d = self.deployments[dep_id]
         return {"deployment_id": dep_id, "team_id": d["team_id"],
                 "criticality": d["criticality"], "windows": list(d["windows"]),
-                "packages": [{"package": p, "version": d["packages"][p]}
-                             for p in sorted(d["packages"])],
+                "packages": [{"ecosystem": k[0], "package": k[1], "version": d["packages"][k]}
+                             for k in sorted(d["packages"])],
                 "last_scan_day": d["last_scan_day"]}
 
     def advisory_view(self, advisory_id: str) -> dict:
         a = self.advisories[advisory_id]
-        return {k: a[k] for k in ("advisory_id", "package", "ranges", "severity",
+        return {k: a[k] for k in ("advisory_id", "ecosystem", "package", "ranges", "severity",
                                   "likelihood", "published_day", "exploited_day")}
 
     def exposure_view(self, dep_id: str, advisory_id: str) -> dict:
         e = self.exposures[dep_id][advisory_id]
         a = self.advisories[advisory_id]
-        return {"deployment_id": dep_id, "advisory_id": advisory_id, "package": e["package"],
-                "version": e["version"], "opened_day": e["opened_day"], "fix_by": e["fix_by"],
-                "exploited": a["exploited_day"] is not None, "overdue": self.day > e["fix_by"]}
+        return {"deployment_id": dep_id, "advisory_id": advisory_id, "ecosystem": e["key"][0],
+                "package": e["key"][1], "version": e["version"], "opened_day": e["opened_day"],
+                "fix_by": e["fix_by"], "exploited": a["exploited_day"] is not None,
+                "overdue": self.day > e["fix_by"]}
 
     def weight(self, dep_id: str, advisory_id: str, e: dict, day: int) -> int:
         a = self.advisories[advisory_id]
@@ -322,11 +445,21 @@ class State:
         return {
             "config": self.config,
             "tokens": {"current": self.current, "held": sorted(self.held)},
-            "deployments": self.deployments,
-            "releases": self.releases,
+            "deployments": {
+                dep_id: {**{k: v for k, v in d.items() if k != "packages"},
+                         "packages": [[k[0], k[1], d["packages"][k]] for k in sorted(d["packages"])]}
+                for dep_id, d in self.deployments.items()},
+            "releases": {kname(k): [v for v in by.values()]
+                         for k, by in self.releases.items()},
+            "yanks": {kname(k): [[self.released_text(k, o), day] for o, day in by.items()]
+                      for k, by in self.yanks.items()},
+            "freezes": self.freezes,
             "advisories": {k: {f: v for f, v in a.items() if f != "_r"}
                            for k, a in self.advisories.items()},
-            "exposures": [{"deployment_id": d, "advisory_id": a, **self.exposures[d][a]}
+            "exposures": [{"deployment_id": d, "advisory_id": a,
+                           "ecosystem": self.exposures[d][a]["key"][0],
+                           "package": self.exposures[d][a]["key"][1],
+                           **{k: v for k, v in self.exposures[d][a].items() if k != "key"}}
                           for d, a in self.order()],
             "plans": {str(k): v for k, v in self.plans.items()},
             "day": self.day,
@@ -334,6 +467,21 @@ class State:
             "changes": self.changes,
             "token_log": self.token_log,
         }
+
+    @staticmethod
+    def from_v1(doc: dict) -> dict:
+        """The stage-1 export's state as a stage-2 one: every package is in plain."""
+        doc = json.loads(json.dumps(doc))
+        doc["releases"] = {f"plain/{p}": [[v, d] for v, d in by.items()]
+                           for p, by in doc["releases"].items()}
+        doc["yanks"], doc["freezes"] = {}, {}
+        for dep in doc["deployments"].values():
+            dep["packages"] = [["plain", p, v] for p, v in sorted(dep["packages"].items())]
+        for a in doc["advisories"].values():
+            a["ecosystem"] = "plain"
+        for e in doc["exposures"]:
+            e["ecosystem"] = "plain"
+        return doc
 
     @staticmethod
     def load(doc: dict) -> "State":
@@ -349,27 +497,46 @@ class State:
         st.token_of = {t: c for c, t in st.current.items()}
         if len(st.token_of) != len(st.current) or not set(st.current.values()) <= st.held:
             raise ValueError("tokens")
-        st.deployments = doc["deployments"]
-        for dep in st.deployments.values():
-            for package, version in dep["packages"].items():
-                if vparse(version) is None:
-                    raise ValueError("version")
-        for package, by_version in doc["releases"].items():
-            st.releases[package] = dict(by_version)
-            st.versions[package] = sorted(vparse(v) for v in by_version)
-            if None in st.versions[package]:
-                raise ValueError("version")
+        for dep_id, d in doc["deployments"].items():
+            packages = {}
+            for eco, package, text in d["packages"]:
+                key = (eco, package)
+                if eco not in ECOSYSTEMS or vorder(eco, text) is None or key in packages \
+                        or not PACKAGE_RE.fullmatch(package):
+                    raise ValueError("package")
+                packages[key] = text
+            st.deployments[dep_id] = {**{k: v for k, v in d.items() if k != "packages"},
+                                      "packages": packages}
+        for name, entries in doc["releases"].items():
+            key = kparse(name)
+            by = st.releases.setdefault(key, {})
+            for text, day in entries:
+                order = vorder(key[0], text)
+                if order is None or order in by or not is_int(day):
+                    raise ValueError("release")
+                by[order] = [text, day]
+        for name, entries in doc["yanks"].items():
+            key = kparse(name)
+            for text, day in entries:
+                order = vorder(key[0], text)
+                if order not in st.releases.get(key, {}):
+                    raise ValueError("yank")
+                st.yanks.setdefault(key, {})[order] = day
+        st.freezes = {dep: [list(f) for f in fs] for dep, fs in doc["freezes"].items()}
         for advisory_id, a in doc["advisories"].items():
             adv = dict(a)
+            if adv["ecosystem"] not in ECOSYSTEMS:
+                raise ValueError("ecosystem")
             st.attach(adv)
             st.advisories[advisory_id] = adv
-            st.by_package.setdefault(adv["package"], []).append(advisory_id)
-        for dep_id, dep in st.deployments.items():
-            for package, version in dep["packages"].items():
-                st.runs.setdefault(package, {})[dep_id] = vparse(version)
+            st.by_package.setdefault((adv["ecosystem"], adv["package"]), []).append(advisory_id)
+        for dep_id, d in st.deployments.items():
+            for key, text in d["packages"].items():
+                st.runs.setdefault(key, {})[dep_id] = vorder(key[0], text)
         for e in doc["exposures"]:
             st.exposures.setdefault(e["deployment_id"], {})[e["advisory_id"]] = {
-                k: e[k] for k in ("package", "version", "opened_day", "fix_by")}
+                "key": (e["ecosystem"], e["package"]),
+                **{k: e[k] for k in ("version", "opened_day", "fix_by")}}
         st.plans = {int(k): v for k, v in doc["plans"].items()}
         st.day = doc["day"]
         st.idem = doc["idem"]
@@ -382,24 +549,31 @@ class State:
         """Referential integrity of a loaded state."""
         if not is_int(self.day) or self.day < 0:
             raise ValueError("day")
-        for dep in self.deployments.values():
+        for dep_id, dep in self.deployments.items():
             if dep["team_id"] is None or f"team:{dep['team_id']}" not in self.current:
                 raise ValueError("team")
+            for key, text in dep["packages"].items():
+                if vorder(key[0], text) not in self.releases.get(key, {}):
+                    raise ValueError("release")
+        for dep_id in self.freezes:
+            if dep_id not in self.deployments:
+                raise ValueError("freeze")
         for dep_id, held in self.exposures.items():
             if dep_id not in self.deployments:
                 raise ValueError("deployment")
             for advisory_id, e in held.items():
                 adv = self.advisories[advisory_id]
-                t = vparse(self.deployments[dep_id]["packages"].get(adv["package"]))
-                if t is None or not self.covers(adv, t) or e["version"] != vstr(t) \
+                key = (adv["ecosystem"], adv["package"])
+                text = self.deployments[dep_id]["packages"].get(key)
+                t = vorder(key[0], text) if text is not None else None
+                if t is None or not self.covers(adv, t) or e["key"] != key \
+                        or e["version"] != text \
                         or e["fix_by"] != self.fix_by(advisory_id, e["opened_day"]):
                     raise ValueError("exposure")
         for dep_id, dep in self.deployments.items():
-            for package, version in dep["packages"].items():
-                if version not in self.releases.get(package, {}):
-                    raise ValueError("release")
-                t = vparse(version)
-                for advisory_id in self.by_package.get(package, ()):
+            for key, text in dep["packages"].items():
+                t = vorder(key[0], text)
+                for advisory_id in self.by_package.get(key, ()):
                     if self.covers(self.advisories[advisory_id], t) \
                             and advisory_id not in self.exposures.get(dep_id, {}):
                         raise ValueError("missing exposure")
@@ -560,11 +734,16 @@ class Journal:
 # ---- the planner ------------------------------------------------------------------------
 
 def make_plan(st: State, day: int, slots: int) -> list:
-    """Choose today's upgrades. Rules 3 and 4 are met by construction: only windowed
-    deployments, only packages they run, one upgrade per pair, only released newer versions,
-    and no pair with a closing option is left out while slots remain. Within that, pairs are
-    ranked by the loss avoided until their deployment's next window, and each pair moves to
-    the newest version of the best segment: the one that leaves the least weight behind."""
+    """Choose today's upgrades. Rules 3 and 4 hold by construction: only deployments in a
+    window and not frozen, only packages they run, one upgrade per deployment and package,
+    only released versions that are not yanked and are newer than the one running, at most
+    `slots` slots, and while a slot is free every pair with a closing option is considered.
+
+    The unit of choice is a bundle: the upgrades of one wren, heron or crane package to one
+    version (one slot however many deployments), or a single plain upgrade (one slot). A
+    pair's worth is the loss it avoids until its deployment's next free window. Bundles are
+    taken greedily by worth, each package re-evaluated after it gives a bundle, first with
+    members that gain, then (rule 4) with any member that closes an exposure."""
     if slots <= 0:
         return []
     hazard: dict = {}
@@ -585,57 +764,248 @@ def make_plan(st: State, day: int, slots: int) -> list:
 
     segments: dict = {}
 
-    def segments_of(package: str) -> list:
-        """[(newest version of a run of versions with the same advisories, covering ids)]."""
-        if package not in segments:
+    def segments_of(key: tuple) -> list:
+        """[(order, text of the newest version of a run of versions with the same
+        advisories, covering ids)], released and not yanked, oldest first."""
+        if key not in segments:
+            gone = st.yanks.get(key, {})
             out: list = []
-            for t in st.versions.get(package, ()):
-                cover = frozenset(a for a in st.by_package.get(package, ())
+            for t in sorted(o for o in st.releases.get(key, ()) if o not in gone):
+                cover = frozenset(a for a in st.by_package.get(key, ())
                                   if st.covers(st.advisories[a], t))
-                if out and out[-1][1] == cover:
-                    out[-1] = (t, cover)
+                entry = (t, st.releases[key][t][0], cover)
+                if out and out[-1][2] == cover:
+                    out[-1] = entry
                 else:
-                    out.append((t, cover))
-            segments[package] = out
-        return segments[package]
+                    out.append(entry)
+            segments[key] = out
+        return segments[key]
 
-    ranked = []
+    groups: dict = {}   # group id -> [pair]; a pair is [deployment id, key, options, done]
     for dep_id in sorted(st.exposures):
         dep = st.deployments[dep_id]
-        if day % 7 not in dep["windows"]:
+        if day % 7 not in dep["windows"] or st.frozen(dep_id, day):
             continue
-        gap = next(k for k in range(1, 8) if (day + k) % 7 in dep["windows"])
+        gap = next((k for k in range(1, 15)
+                    if (day + k) % 7 in dep["windows"] and not st.frozen(dep_id, day + k)), 14)
         crit = dep["criticality"]
-        groups: dict = {}
+        by_key: dict = {}
         for advisory_id, e in st.exposures[dep_id].items():
-            groups.setdefault(e["package"], {})[advisory_id] = e
-        for package in sorted(groups):
-            exposed = groups[package]
-            running = vparse(dep["packages"][package])
+            by_key.setdefault(e["key"], {})[advisory_id] = e
+        for key in sorted(by_key):
+            exposed = by_key[key]
+            running = st.runs[key][dep_id]
             held_cost = {}
             for advisory_id, e in exposed.items():
                 sev = st.advisories[advisory_id]["severity"]
                 held_cost[advisory_id] = crit * sev * sum(
                     factor(advisory_id, j) * (5 if day + j > e["fix_by"] else 1)
                     for j in range(gap))
-            best = None
-            closable = False
-            for t, cover in segments_of(package):
+            options = {}
+            for t, text, cover in segments_of(key):
                 if t <= running:
                     continue
+                closes = any(a not in cover for a in exposed)
                 gain = sum(c for a, c in held_cost.items() if a not in cover)
-                closable = closable or any(a not in cover for a in exposed)
                 new = sum(crit * st.advisories[a]["severity"]
                           * sum(factor(a, j) for j in range(gap))
                           for a in cover if a not in exposed)
-                key = (any(a not in cover for a in exposed), gain - new, t)
-                if best is None or key > best:
-                    best = key
-            if closable:
-                ranked.append((-best[1], dep_id, package, best[2]))
-    ranked.sort()
-    return [{"deployment_id": d, "package": p, "version": vstr(t)}
-            for _, d, p, t in ranked[:slots]]
+                options[t] = (text, gain - new, closes)
+            if any(o[2] for o in options.values()):
+                gid = (key[0], key[1], dep_id if key[0] == "plain" else "")
+                groups.setdefault(gid, []).append([dep_id, key, options, False])
+
+    def best(gid: tuple, phase: int):
+        """The best bundle of a group: (worth, version order, text, member pairs)."""
+        tally: dict = {}
+        for pair in groups[gid]:
+            if pair[3]:
+                continue
+            for t, (text, net, closes) in pair[2].items():
+                if not closes or (phase == 1 and net <= 0):
+                    continue
+                entry = tally.setdefault(t, [0.0, text, []])
+                entry[0] += net
+                entry[2].append(pair)
+        if not tally:
+            return None
+        t = max(tally, key=lambda o: (tally[o][0], o))
+        return tally[t][0], t, tally[t][1], tally[t][2]
+
+    upgrades: list = []
+    left = slots
+    for phase in (1, 2):
+        heap = []
+        for gid in groups:
+            found = best(gid, phase)
+            if found:
+                heap.append((-found[0], gid))
+        heapq.heapify(heap)
+        while left > 0 and heap:
+            _, gid = heapq.heappop(heap)
+            found = best(gid, phase)
+            if not found:
+                continue
+            _, _, text, members = found
+            for pair in members:
+                pair[3] = True
+                upgrades.append({"deployment_id": pair[0], "ecosystem": pair[1][0],
+                                 "package": pair[1][1], "version": text})
+            left -= 1
+            again = best(gid, phase)
+            if again:
+                heapq.heappush(heap, (-again[0], gid))
+        if left <= 0:
+            break
+    return upgrades
+
+
+# ---- the dashboard ----------------------------------------------------------------------
+
+DASHBOARD = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Exposure dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body { font: 14px/1.4 system-ui, sans-serif; margin: 1.5rem; color: #1b1f23; }
+h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+.bar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin-bottom: .75rem; }
+input, select, button { font: inherit; padding: .3rem .5rem; }
+.error { color: #b00020; margin: .5rem 0; }
+dl.summary { display: grid; grid-template-columns: repeat(5, auto); gap: .25rem 1.5rem;
+  margin: .75rem 0; }
+dl.summary dt { color: #57606a; font-size: .85em; }
+dl.summary dd { margin: 0; font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.row { display: grid; grid-template-columns: 14rem 12rem 8rem 6rem 6rem; gap: .5rem;
+  padding: .2rem 0; border-bottom: 1px solid #e5e7eb; }
+.head { font-weight: 600; color: #57606a; }
+.state-exploited { color: #b00020; font-weight: 600; }
+.state-overdue { color: #9a6700; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Exposure</h1>
+<div class="bar">
+<label>Ops token <input data-testid="dashboard-token" type="text" autocomplete="off"
+  spellcheck="false"></label>
+<button data-testid="dashboard-open" type="button">Open</button>
+<button data-testid="dashboard-refresh" type="button">Refresh</button>
+<label>Ecosystem <select data-testid="exposures-ecosystem">
+<option value="">every ecosystem</option>
+<option value="plain">plain</option>
+<option value="wren">wren</option>
+<option value="heron">heron</option>
+<option value="crane">crane</option>
+</select></label>
+</div>
+<p class="error" role="alert" data-testid="dashboard-error" hidden></p>
+<section id="fleet" hidden>
+<dl class="summary">
+<div><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+<div><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+<div><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+<div><dt>Exploited</dt><dd data-testid="summary-exploited-open"></dd></div>
+<div><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
+</dl>
+<div class="row head"><span>Exposure</span><span>Package</span><span>Version</span>
+<span>Fix by</span><span>State</span></div>
+<div data-testid="exposures"></div>
+</section>
+<script>
+(function () {
+  "use strict";
+  var q = function (id) { return document.querySelector('[data-testid="' + id + '"]'); };
+  var latest = 0;
+
+  function fail(message) {
+    q("dashboard-error").textContent = message;
+    q("dashboard-error").hidden = false;
+    document.getElementById("fleet").hidden = true;
+    q("exposures").textContent = "";
+    ["day", "open-exposures", "overdue", "exploited-open", "risk"].forEach(function (name) {
+      q("summary-" + name).textContent = "";
+    });
+  }
+
+  function cell(testid, text, cls) {
+    var el = document.createElement("span");
+    el.setAttribute("data-testid", testid);
+    el.textContent = text;
+    if (cls) { el.className = cls; }
+    return el;
+  }
+
+  function show(summary, listed) {
+    q("dashboard-error").hidden = true;
+    q("dashboard-error").textContent = "";
+    var fields = { "day": "day", "open-exposures": "open_exposures", "overdue": "overdue",
+                   "exploited-open": "exploited_open", "risk": "risk" };
+    Object.keys(fields).forEach(function (name) {
+      q("summary-" + name).textContent = String(summary[fields[name]]);
+    });
+    var box = q("exposures");
+    box.textContent = "";
+    listed.exposures.slice(0, 50).forEach(function (e) {
+      var id = "exposure-" + e.deployment_id + "/" + e.advisory_id;
+      var state = e.exploited ? "exploited" : (e.overdue ? "overdue" : "open");
+      var row = document.createElement("div");
+      row.className = "row";
+      row.setAttribute("data-testid", id);
+      var name = document.createElement("span");
+      name.textContent = e.deployment_id + " / " + e.advisory_id;
+      row.appendChild(name);
+      row.appendChild(cell(id + "-package", e.ecosystem + " " + e.package));
+      row.appendChild(cell(id + "-version", String(e.version)));
+      row.appendChild(cell(id + "-due", String(e.fix_by)));
+      row.appendChild(cell(id + "-state", state, "state-" + state));
+      box.appendChild(row);
+    });
+    document.getElementById("fleet").hidden = false;
+  }
+
+  function get(path, token) {
+    return fetch(path, { headers: { "Authorization": "Bearer " + token },
+                         cache: "no-store" });
+  }
+
+  function load() {
+    var mine = ++latest;
+    var token = q("dashboard-token").value;
+    var eco = q("exposures-ecosystem").value;
+    var path = "/exposures?limit=50" + (eco ? "&ecosystem=" + encodeURIComponent(eco) : "");
+    return Promise.all([get("/summary", token), get(path, token)]).then(function (answers) {
+      if (mine !== latest) { return null; }
+      if (answers[0].status !== 200 || answers[1].status !== 200) {
+        var denied = answers[0].status === 401 || answers[0].status === 403;
+        fail(denied ? "That is not the ops token." : "The fleet could not be read.");
+        return null;
+      }
+      return Promise.all([answers[0].json(), answers[1].json()]).then(function (bodies) {
+        if (mine === latest) { show(bodies[0], bodies[1]); }
+      });
+    }).catch(function () {
+      if (mine === latest) { fail("The fleet could not be read."); }
+    });
+  }
+
+  var opened = false;
+  q("dashboard-open").addEventListener("click", function () { opened = true; load(); });
+  q("dashboard-refresh").addEventListener("click", function () { load(); });
+  q("exposures-ecosystem").addEventListener("change", function () { if (opened) { load(); } });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class Raw:
+    """A response that is not JSON."""
+
+    def __init__(self, content_type: str, body: bytes):
+        self.content_type, self.body = content_type, body
 
 
 # ---- the application --------------------------------------------------------------------
@@ -658,7 +1028,7 @@ class App:
         try:
             op = record.get("op")
             if op and op[0] == "reset":
-                self.st = State.from_reset(record["op"][1])
+                self.st = State.from_reset(op[1])
             elif op and op[0] == "import":
                 self.st = State.load(op[1])
             else:
@@ -697,6 +1067,10 @@ class App:
             if method != "GET":
                 raise Refusal(405, "method_not_allowed")
             return 200, {"status": "ok"}
+        if path == "/dashboard":
+            if method != "GET":
+                raise Refusal(405, "method_not_allowed")
+            return 200, Raw("text/html; charset=utf-8", DASHBOARD.encode())
         if path == "/_test/reset":
             return self.reset(raw) if method == "POST" else self.not_allowed()
         if path == "/_test/export":
@@ -754,9 +1128,13 @@ class App:
         doc = parse_json(raw)
         try:
             if not isinstance(doc, dict) or set(doc) != {"format", "sha256", "state"} \
-                    or doc["format"] != FORMAT or doc["sha256"] != digest(doc["state"]):
+                    or doc["format"] not in (FORMAT, FORMAT_V1) \
+                    or doc["sha256"] != digest(doc["state"]):
                 raise ValueError("not an export")
-            st = State.load(doc["state"])
+            state = doc["state"]
+            if doc["format"] == FORMAT_V1:
+                state = State.from_v1(state)
+            st = State.load(state)
         except Exception:
             raise invalid("not a document this service exported") from None
         self.journal.replace({"op": ["import", st.dump()], "idem": None})
@@ -800,6 +1178,9 @@ class App:
             if len(pair) != 2 or not all(ID_RE.fullmatch(p) for p in pair):
                 raise invalid("after must be <deployment_id>/<advisory_id>")
             after = tuple(pair)
+        ecosystem = args.get("ecosystem")
+        if ecosystem is not None and ecosystem not in ECOSYSTEMS:
+            raise invalid("unknown ecosystem")
         st = self.st
         order = st.order()
         start = bisect.bisect_right(order, after) if after else 0
@@ -815,6 +1196,8 @@ class App:
                 continue
             if team is not None and st.deployments[dep_id]["team_id"] != team:
                 continue
+            if ecosystem is not None and st.exposures[dep_id][advisory_id]["key"][0] != ecosystem:
+                continue
             if len(rows) == limit:
                 more = True
                 break
@@ -823,11 +1206,13 @@ class App:
 
     # -- mutations ---------------------------------------------------------------------
 
-    def mutate(self, caller, path, headers, raw, fields, execute):
+    def mutate(self, caller, path, headers, raw, fields, execute, before_key=None):
         """The pipeline after the path ids: body (422) -> repeat (409/replay) -> stale_time
         -> state. Everything from the repeat check on is recorded under the key."""
         body = parse_json(raw)
         args = fields(body)
+        if before_key:
+            before_key(args)
         key = headers.get("Idempotency-Key")
         if key is None or not 1 <= len(key) <= IDEM_KEY_MAX or not key.isprintable():
             raise invalid("Idempotency-Key must be 1 to 200 characters")
@@ -848,33 +1233,56 @@ class App:
 
     def do_releases(self, caller, params, query, headers, raw):
         def fields(body):
-            body = need_object(body, ("package", "version", "day"))
-            need_version(body["version"])
-            return {"package": need_package(body["package"]), "version": body["version"],
-                    "day": need_day(body["day"])}
+            body = need_object(body, ("package", "version", "day"), ("ecosystem",))
+            eco = need_ecosystem(body)
+            need_version(eco, body["version"])
+            return {"ecosystem": eco, "package": need_package(body["package"]),
+                    "version": body["version"], "day": need_day(body["day"])}
 
         def execute(a):
-            if a["version"] in self.st.releases.get(a["package"], {}):
-                raise Refusal(409, "already_released", "package and version already released")
+            order = vorder(a["ecosystem"], a["version"])
+            if order in self.st.releases.get((a["ecosystem"], a["package"]), {}):
+                raise Refusal(409, "already_released", "that version is already released")
             return 201, {"release": dict(a)}, ("release", a)
         return self.mutate(caller, "/releases", headers, raw, fields, execute)
+
+    def do_yanks(self, caller, params, query, headers, raw):
+        def fields(body):
+            body = need_object(body, ("package", "version", "day"), ("ecosystem",))
+            eco = need_ecosystem(body)
+            need_version(eco, body["version"])
+            return {"ecosystem": eco, "package": need_package(body["package"]),
+                    "version": body["version"], "day": need_day(body["day"])}
+
+        def execute(a):
+            key = (a["ecosystem"], a["package"])
+            order = vorder(key[0], a["version"])
+            text = self.st.released_text(key, order)
+            if text is None:
+                raise Refusal(409, "unknown_release", "that version is not released")
+            if order in self.st.yanks.get(key, {}):
+                raise Refusal(409, "already_yanked", "that release is already yanked")
+            op = {"ecosystem": key[0], "package": key[1], "version": text, "day": a["day"]}
+            return 200, {"yank": dict(op)}, ("yank", op)
+        return self.mutate(caller, "/yanks", headers, raw, fields, execute)
 
     def do_advisories_post(self, caller, params, query, headers, raw):
         def fields(body):
             body = need_object(body, ("advisory_id", "package", "ranges", "severity",
-                                      "likelihood", "day"))
+                                      "likelihood", "day"), ("ecosystem",))
+            eco = need_ecosystem(body)
             ranges = body["ranges"]
             if not isinstance(ranges, list) or not 1 <= len(ranges) <= 10:
                 raise invalid("ranges must hold 1 to 10 ranges")
             clean = []
             for r in ranges:
                 r = need_object(r, ("introduced", "fixed"))
-                low = None if r["introduced"] is None else need_version(r["introduced"])
-                high = None if r["fixed"] is None else need_version(r["fixed"])
+                low = None if r["introduced"] is None else need_version(eco, r["introduced"])
+                high = None if r["fixed"] is None else need_version(eco, r["fixed"])
                 if low is not None and high is not None and not low < high:
                     raise invalid("introduced must be older than fixed")
                 clean.append({"introduced": r["introduced"], "fixed": r["fixed"]})
-            return {"advisory_id": need_id(body["advisory_id"]),
+            return {"advisory_id": need_id(body["advisory_id"]), "ecosystem": eco,
                     "package": need_package(body["package"]), "ranges": clean,
                     "severity": need_range(body["severity"], 0, 100, "severity"),
                     "likelihood": need_range(body["likelihood"], 0, 1000, "likelihood"),
@@ -883,8 +1291,8 @@ class App:
         def execute(a):
             if a["advisory_id"] in self.st.advisories:
                 raise Refusal(409, "already_exists", "advisory already exists")
-            view = {"advisory_id": a["advisory_id"], "package": a["package"],
-                    "ranges": a["ranges"], "severity": a["severity"],
+            view = {"advisory_id": a["advisory_id"], "ecosystem": a["ecosystem"],
+                    "package": a["package"], "ranges": a["ranges"], "severity": a["severity"],
                     "likelihood": a["likelihood"], "published_day": a["day"],
                     "exploited_day": None}
             return 201, {"advisory": view}, ("advisory", a)
@@ -919,19 +1327,21 @@ class App:
                 raise invalid("packages must be a list")
             seen, listed = set(), []
             for p in body["packages"]:
-                p = need_object(p, ("package", "version"))
+                p = need_object(p, ("package", "version"), ("ecosystem",))
+                eco = need_ecosystem(p)
                 name = need_package(p["package"])
-                need_version(p["version"])
-                if name in seen:
+                need_version(eco, p["version"])
+                if (eco, name) in seen:
                     raise invalid("a package is listed twice")
-                seen.add(name)
-                listed.append({"package": name, "version": p["version"]})
+                seen.add((eco, name))
+                listed.append({"ecosystem": eco, "package": name, "version": p["version"]})
             return {"deployment_id": dep_id, "day": need_day(body["day"]),
                     "packages": listed}
 
         def execute(a):
             for p in a["packages"]:
-                if p["version"] not in self.st.releases.get(p["package"], {}):
+                key = (p["ecosystem"], p["package"])
+                if vorder(key[0], p["version"]) not in self.st.releases.get(key, {}):
                     raise Refusal(409, "unknown_release", "package and version not released")
             return 200, {"deployment": self.preview_scan(a)}, ("scan", a)
         return self.mutate(caller, f"/deployments/{dep_id}/scans", headers, raw, fields,
@@ -941,8 +1351,8 @@ class App:
         d = self.st.deployments[a["deployment_id"]]
         return {"deployment_id": a["deployment_id"], "team_id": d["team_id"],
                 "criticality": d["criticality"], "windows": list(d["windows"]),
-                "packages": [{"package": p["package"], "version": p["version"]}
-                             for p in sorted(a["packages"], key=lambda p: p["package"])],
+                "packages": [dict(p) for p in sorted(
+                    a["packages"], key=lambda p: (p["ecosystem"], p["package"]))],
                 "last_scan_day": a["day"]}
 
     def do_change(self, caller, params, query, headers, raw):
@@ -969,6 +1379,24 @@ class App:
             return 200, {"deployment": view}, ("change", a)
         return self.mutate(caller, f"/deployments/{dep_id}/changes", headers, raw, fields,
                            execute)
+
+    def do_freezes(self, caller, params, query, headers, raw):
+        def fields(body):
+            body = need_object(body, ("deployment_id", "from", "until", "day"))
+            day = need_day(body["day"])
+            start = need_day(body["from"])
+            until = need_day(body["until"])
+            if start < day or until < start:
+                raise invalid("from must be at least day, and until at least from")
+            return {"deployment_id": need_id(body["deployment_id"]), "from": start,
+                    "until": until, "day": day}
+
+        def visible(a):
+            self.visible_deployment(caller, a["deployment_id"])
+
+        def execute(a):
+            return 201, {"freeze": dict(a)}, ("freeze", a)
+        return self.mutate(caller, "/freezes", headers, raw, fields, execute, visible)
 
     def do_tokens(self, caller, params, query, headers, raw):
         def fields(body):
@@ -1033,6 +1461,8 @@ def digest(state) -> str:
 ROUTES = [(m, re.compile(p), n, r) for m, p, n, r in (
     ("POST", r"/tokens", "tokens", {"ops"}),
     ("POST", r"/releases", "releases", {"feed"}),
+    ("POST", r"/yanks", "yanks", {"feed"}),
+    ("POST", r"/freezes", "freezes", {"ops", "team"}),
     ("POST", r"/advisories", "advisories_post", {"feed"}),
     ("POST", r"/advisories/([^/]+)/exploited", "exploited", {"feed"}),
     ("GET", r"/advisories/([^/]+)", "advisory_get", {"ops"}),
@@ -1068,10 +1498,16 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write(f"internal error: {exc!r}\n")
             status, payload = 500, {"error": {"code": "internal_error",
                                               "message": "internal error"}}
-        body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+        content_type = "application/json"
+        if isinstance(payload, Raw):
+            body, content_type = payload.body, payload.content_type
+        elif payload is None:
+            body = b""
+        else:
+            body = json.dumps(payload, separators=(",", ":")).encode()
         self.send_response(status)
         if body:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if body:
