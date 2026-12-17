@@ -61,3 +61,42 @@ stage-1/Dockerfile  RUN.md  DESIGN.md  CHECKLIST.md
 stage-1/app/{main.py (server+routing), validate.py, state.py (model + apply), wal.py, planner.py}
 ```
 Dockerfile: `FROM python:3.12-slim`, copy app, `ENV DATA_DIR=/data`, `VOLUME /data`, `CMD ["python","-m","app.main"]` reading `PORT` (default 8080), bind 0.0.0.0, `PYTHONUNBUFFERED=1`. RUN.md: `docker build -t exposure . && docker run --rm -e PORT=8080 -p 8080:8080 -v exposure-data:/data exposure`.
+
+---
+# Stage 2 design delta (stage-1 design above still applies)
+
+## 1. Package identity and versions
+- Internal package key = `(ecosystem, name)` everywhere (releases, `by_package`, `runs`, exposures, plan groups, idem). Views always emit `ecosystem` beside `package`.
+- Per-ecosystem `parse(text) -> key` (None if invalid or len>64). The key is a plain Python tuple such that **tuple equality ⇔ same version and tuple `<` ⇔ older**. Everything (sorted release lists, `covers`, `already_released`, `unknown_release`, "newer than running", yank lookup) works on keys, never on text. Store the text beside the key (`releases[pkg] = {key: (text, day)}`; deployment packages `{pkg: (text, key)}`; exposure `version` = text of latest scan).
+- plain: `(maj,min,pat)`.
+- wren: regex `(N)\.(N)\.(N)(?:-(ID(?:\.ID)*))?(?:\+(ID(?:\.ID)*))?`, `ID=[0-9A-Za-z-]+`, N=`0|[1-9][0-9]{0,8}`. Pre-release id all digits → must match N (else invalid). key = `(maj,min,pat, (1,) if no pre else (0, ids))`, id → numeric `(1,n,"")`, alnum `(0,0,s)` (numeric NEWER than alnum — literal spec; Reviewer's vectors agree). Prefix-shorter older = tuple order. Build dropped.
+- heron: `(?:(N)!)?(N(?:\.N){0,4})(?:(a|b|rc)(N)|\.(post|dev)(N))?` fullmatch. key = `(epoch, release_without_trailing_zeros, rank, num)`, rank dev0 a1 b2 rc3 none4 post5 (none→num 0). Stripped-tuple compare equals zero-padded compare.
+- crane: `(?:(N):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?` fullmatch; no other `:`/`-`. Every digit run ≤9 chars (check with `re.findall(r'\d+')`). part-key: split with `re.findall(r'([^0-9]*)([0-9]*)', s)` (drop final empty match) into pairs `(ndkey, int(digits or 0))`, `ndkey = tuple(rank(c)) + (0,)` with rank `~`=-1, letters=`ord(c)`, `.`=200, `+`=300 (NOT ASCII order). Zero pair Z=`((0,),0)`; strip trailing Z's then append one Z terminator, so shorter strings pad with "end of run"/0 correctly (`1`>`1~`, `1.0`<`1.0.0`). key=`(epoch, part_key(upstream), part_key(revision or "0"))`.
+- Test vectors: Reviewer's `/home/adnin/darkfactory/band-work/reviewer/ref_cmp.py` + `api_cmp_probe.py` (independent of this design) — run them; also the examples in CHECKLIST S11–S13.
+
+## 2. Validation changes
+- `ecosystem`: `type(x) is str and x in ECOSYSTEMS`; absent → "plain"; `null` → 422. Apply in release, advisory, scan entries (need_object optional key), yank, and `?ecosystem=` query (empty string 422).
+- Version validated in the package's ecosystem; for ranges in the advisory's ecosystem, `introduced < fixed` by key (equal ⇒ 422).
+- Unknown-key rule unchanged (new optional key `ecosystem` only).
+
+## 3. Yanks and freezes
+- `state.yanked: set[(pkg, key)]`; `state.freezes: dict[dep_id] -> list[(from, until, day)]`. `frozen(dep, d) = any(f<=d<=u)`.
+- `POST /yanks` roles {feed}, route fields `ecosystem?,package,version,day`; execute: lookup `releases[pkg].get(key)` → else 409 unknown_release; in yanked → 409 already_yanked; ok → 200 `{"yank":{ecosystem,package,version: release text,day}}`.
+- `POST /freezes` roles {team, ops}. Body parse+validate (`deployment_id` id regex, `from`,`until`,`day` ints ≥0, from≥day, until≥from); then deployment lookup (404; other team's → 404 for team callers) — judgement call: placed right after body validation and before key replay, like a path id. Then standard key/stale; apply; 201.
+- Journal ops `yank`, `freeze` through the same `commit`; export/import and `State.check` include them.
+
+## 4. Planner with slots (replace stage-1 `make_plan`)
+Eligible deployment on day d: `d%7 ∈ windows` and not frozen. Candidate version set per package: non-yanked released versions, grouped into "segments" (consecutive versions covered by the same advisory set; newest non-yanked member of each segment is the representative) — representatives only needed.
+For each eligible `(dep, pkg)` with ≥1 open exposure on pkg and each representative `v > running` (by key): `closes` = any exposure advisory not covering v; `val(dep,pkg,v)` = stage-1 score (horizon-weighted closed weight − newly opened weight). Only `closes` options are "closing candidates".
+Greedy over GROUPS (non-plain: `(pkg, v)`; plain: `(dep, pkg, v)` singleton, i.e. its own slot): marginal gain of a group = Σ over its deployments of `max(0, val − current assigned val)` where a deployment currently assigned (in a chosen group) counts only the improvement; pick the best group with ≥1 closing member; repeat until `slots` groups are chosen or no group has a closing member (rule 4: never stop earlier). Use lazy greedy (priority queue; marginal gains only shrink) — 300 deployments × ≤30 packages × few segments is cheap, but keep the O(slots × groups) naive loop out of the 1 s budget. After the loop: assign each (dep,pkg) to its best chosen group, drop groups left empty (then continue picking if slots free), and add **free riders** (closing members of already-chosen groups) even with slots full. Emit one upgrade per (dep,pkg) with the release's own text. Sort `upgrades` by (deployment_id, ecosystem, package) for determinism.
+Hard checks to unit-test: groups ≤ slots; ≤1 per (dep,pkg); every upgrade strictly newer, released, not yanked; windows/frozen; maximality (brute force: no closing candidate that fits is left when groups < slots).
+
+## 5. Export / import
+- Export `format = "exposure-state/2"` (+ sha256 as before) including yanks and freezes; ecosystem-aware.
+- Import accepts `/2` and `/1`. For `/1`: verify marker + sha256 over the v1 state exactly as stage 1 did, then migrate on a scratch dict: releases `pkg → {version: day}` → `("plain",pkg)`; advisories/exposures/deployments.packages/plans gain `ecosystem:"plain"`; yanks/freezes empty; **idem table copied verbatim** (stored responses must not gain ecosystem); then the normal `State.load` + `check()`. Reject anything else with 422, state untouched. Journal the migrated v2 dump.
+
+## 6. Dashboard
+`GET /dashboard` (no auth; before auth/route table) returns `text/html; charset=utf-8`, single inline `<script>`/`<style>`, no external URLs. DOM sketch: `dashboard-token` input, `dashboard-open`, `dashboard-refresh` buttons, `dashboard-error` div (hidden/removed by default), a `<section hidden>` wrapping the five `summary-*` spans and `exposures-ecosystem` select + `exposures` container (the select may stay visible, but nothing named `summary-*`/`exposure-*` before success; safest: hide the whole fleet section). `load(token, eco)`: `fetch('/summary')` and `fetch('/exposures?limit=50' + (eco ? '&ecosystem='+eco : ''))` with the Bearer header; if either is 401/403 → show error text, clear + hide the fleet section, do not render partial data; else fill with `textContent`, `String(n)` for ints, build rows (`div[data-testid="exposure-<dep>/<adv>"]` + four child spans). `select.onchange` → reload using the token in the input. `refresh` → reload with current input value and select value. Row state: `exploited` ? 'exploited' : `overdue` ? 'overdue' : 'open'. Do not use innerHTML with data.
+
+## 7. Layout
+Keep single-file `app.py` or split `versions.py` (comparators), `planner.py`, `dashboard.py` if easier. Dockerfile/RUN.md unchanged. Do not touch `stage-1/`.
