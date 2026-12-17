@@ -857,6 +857,7 @@ def make_plan(st: State, day: int, slots: int) -> list:
                 heapq.heappush(heap, (-again[0], gid))
         if left <= 0:
             break
+    upgrades.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
     return upgrades
 
 
