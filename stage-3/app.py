@@ -1,4 +1,5 @@
-"""Exposure service, stage 2: ecosystems, shared slots, yanks, freezes, the dashboard.
+"""Exposure service, stage 3: requirements, top-level packages, reading the past (plus the
+stage-2 ecosystems, shared slots, yanks, freezes and dashboard).
 
 One process, standard library only. All state lives in memory behind one lock and is made
 durable by an append-only journal: a mutation is applied in memory, queued on the journal
@@ -23,8 +24,10 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-FORMAT = "exposure-state/2"
+FORMAT = "exposure-state/3"
+FORMAT_V2 = "exposure-state/2"
 FORMAT_V1 = "exposure-state/1"
+MAX_REQUIRES = 10
 ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 LONGEST = 64
 
@@ -149,6 +152,38 @@ def need_version(ecosystem: str, x):
     return t
 
 
+def need_requires(ecosystem: str, own: str, x) -> list:
+    """A release's requirements, as published: [{"package", "range": {"introduced", "fixed"}}]."""
+    if not isinstance(x, list) or len(x) > MAX_REQUIRES:
+        raise invalid(f"requires must be a list of at most {MAX_REQUIRES} requirements")
+    out, seen = [], set()
+    for item in x:
+        item = need_object(item, ("package", "range"))
+        name = need_package(item["package"])
+        if name == own:
+            raise invalid("a release cannot require its own package")
+        if name in seen:
+            raise invalid("a package is required twice")
+        seen.add(name)
+        r = need_object(item["range"], ("introduced", "fixed"))
+        low = None if r["introduced"] is None else need_version(ecosystem, r["introduced"])
+        high = None if r["fixed"] is None else need_version(ecosystem, r["fixed"])
+        if low is not None and high is not None and not low < high:
+            raise invalid("introduced must be older than fixed")
+        out.append({"package": name,
+                    "range": {"introduced": r["introduced"], "fixed": r["fixed"]}})
+    return out
+
+
+def parse_requires(ecosystem: str, requires: list) -> tuple:
+    """((package name, introduced order or None, fixed order or None), ...) in listed order."""
+    return tuple((r["package"],
+                  None if r["range"]["introduced"] is None
+                  else vorder(ecosystem, r["range"]["introduced"]),
+                  None if r["range"]["fixed"] is None
+                  else vorder(ecosystem, r["range"]["fixed"])) for r in requires)
+
+
 def need_package(x) -> str:
     if not isinstance(x, str) or not PACKAGE_RE.fullmatch(x):
         raise invalid("not a package name")
@@ -245,7 +280,12 @@ class State:
         self.idem: dict = {}        # caller id -> {key: [path, canon, status, response]}
         self.changes: list = []
         self.token_log: list = []
+        self.dep_hist: dict = {}    # deployment id -> [[day, criticality, windows, last_scan_day, packages]]
+        self.exp_hist: dict = {}    # deployment id -> [[advisory id, opened_day, fix_by, closed_day]]
+        self.as_of_floor = 0        # the earliest day `as_of` may name
         self._order = None
+        self._via: dict = {}        # packages tuple -> {package key: [top-level names]}
+        self._requires: dict = {}   # (package key, version order) -> parsed requirements
 
     # -- setup ------------------------------------------------------------------------
 
@@ -261,6 +301,8 @@ class State:
             st.deployments[d["deployment_id"]] = {
                 "team_id": d["team_id"], "criticality": d["criticality"],
                 "windows": list(d["windows"]), "packages": {}, "last_scan_day": None}
+            st.dep_hist[d["deployment_id"]] = [[-1, d["criticality"], tuple(d["windows"]),
+                                                None, ()]]
         return st
 
     def set_token(self, caller: str, token: str) -> None:
@@ -295,6 +337,51 @@ class State:
         found = self.releases.get(key, {}).get(order)
         return found[0] if found else None
 
+    def requirements(self, key: tuple, order) -> tuple:
+        """Parsed requirements of one release (see `parse_requires`)."""
+        found = self._requires.get((key, order))
+        if found is None:
+            release = self.releases.get(key, {}).get(order)
+            found = parse_requires(key[0], release[2]) if release else ()
+            self._requires[(key, order)] = found
+        return found
+
+    def via_map(self, packages: tuple) -> dict:
+        """For a deployment running `packages` (a tuple of (ecosystem, name, version text)):
+        {package key: names of the top-level packages that reach it}. An edge A -> B exists
+        when A's running release lists B and the deployment runs B, whether or not the
+        requirement holds."""
+        found = self._via.get(packages)
+        if found is not None:
+            return found
+        run = {(e, n): t for e, n, t in packages}
+        edges = {}
+        reached = set()
+        for key, text in run.items():
+            out = []
+            for name, _, _ in self.requirements(key, vorder(key[0], text)):
+                other = (key[0], name)
+                if other in run:
+                    out.append(other)
+                    reached.add(other)
+            edges[key] = out
+        found = {key: [] for key in run}
+        for top in sorted(k for k in run if k not in reached):
+            seen, stack = {top}, [top]
+            while stack:
+                for nxt in edges[stack.pop()]:
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            for key in seen:
+                found[key].append(top[1])
+        for names in found.values():
+            names.sort()
+        if len(self._via) > 50000:
+            self._via.clear()
+        self._via[packages] = found
+        return found
+
     # -- mutators ---------------------------------------------------------------------
 
     def raise_day(self, day: int) -> None:
@@ -303,7 +390,8 @@ class State:
 
     def apply_release(self, a: dict) -> None:
         key = (a.get("ecosystem", "plain"), a["package"])
-        self.releases.setdefault(key, {})[vorder(key[0], a["version"])] = [a["version"], a["day"]]
+        self.releases.setdefault(key, {})[vorder(key[0], a["version"])] = [
+            a["version"], a["day"], a.get("requires", [])]
         self.raise_day(a["day"])
 
     def apply_yank(self, a: dict) -> None:
@@ -339,9 +427,12 @@ class State:
                      for r in adv["ranges"]]
 
     def open_exposure(self, dep_id, advisory_id, key, text, day) -> None:
+        fix_by = self.fix_by(advisory_id, day)
+        interval = [advisory_id, day, fix_by, None]
+        self.exp_hist.setdefault(dep_id, []).append(interval)
         self.exposures.setdefault(dep_id, {})[advisory_id] = {
-            "key": key, "version": text, "opened_day": day,
-            "fix_by": self.fix_by(advisory_id, day)}
+            "key": key, "version": text, "opened_day": day, "fix_by": fix_by,
+            "iv": interval}
         self._order = None
 
     def apply_exploited(self, a: dict) -> None:
@@ -358,6 +449,8 @@ class State:
             packages[(p.get("ecosystem", "plain"), p["package"])] = p["version"]
         dep["packages"] = packages
         dep["last_scan_day"] = day
+        self.note(a["deployment_id"], day, dep, tuple(sorted((k[0], k[1], t)
+                                                             for k, t in packages.items())))
         holding = {}
         for key, text in packages.items():
             t = vorder(key[0], text)
@@ -367,7 +460,7 @@ class State:
                     holding[advisory_id] = (key, text)
         held = self.exposures.setdefault(dep_id, {})
         for advisory_id in [x for x in held if x not in holding]:
-            del held[advisory_id]
+            held.pop(advisory_id)["iv"][3] = day
             self._order = None
         for advisory_id, (key, text) in holding.items():
             if advisory_id in held:
@@ -385,7 +478,16 @@ class State:
         if "windows" in a:
             dep["windows"] = list(a["windows"])
         self.changes.append(dict(a))
+        self.note(a["deployment_id"], a["day"], dep, self.dep_hist[a["deployment_id"]][-1][4])
         self.raise_day(a["day"])
+
+    def note(self, dep_id: str, day: int, dep: dict, packages: tuple) -> None:
+        """Append what the deployment looked like at the end of `day` so far."""
+        hist = self.dep_hist[dep_id]
+        if hist[-1][4] == packages:
+            packages = hist[-1][4]      # share the tuple
+        hist.append([day, dep["criticality"], tuple(dep["windows"]), dep["last_scan_day"],
+                     packages])
 
     def apply_token(self, a: dict) -> None:
         self.set_token(a["caller"], a["token"])
@@ -417,8 +519,10 @@ class State:
     def exposure_view(self, dep_id: str, advisory_id: str) -> dict:
         e = self.exposures[dep_id][advisory_id]
         a = self.advisories[advisory_id]
+        via = self.via_map(self.dep_hist[dep_id][-1][4]).get(e["key"], [])
         return {"deployment_id": dep_id, "advisory_id": advisory_id, "ecosystem": e["key"][0],
-                "package": e["key"][1], "version": e["version"], "opened_day": e["opened_day"],
+                "package": e["key"][1], "version": e["version"], "via": list(via),
+                "opened_day": e["opened_day"],
                 "fix_by": e["fix_by"], "exploited": a["exploited_day"] is not None,
                 "overdue": self.day > e["fix_by"]}
 
@@ -442,6 +546,15 @@ class State:
     # -- export / import --------------------------------------------------------------
 
     def dump(self) -> dict:
+        sets: dict = {}
+
+        def interned(packages: tuple) -> int:
+            if packages not in sets:
+                sets[packages] = len(sets)
+            return sets[packages]
+
+        history = {dep_id: [[e[0], e[1], list(e[2]), e[3], interned(e[4])] for e in entries]
+                   for dep_id, entries in self.dep_hist.items()}
         return {
             "config": self.config,
             "tokens": {"current": self.current, "held": sorted(self.held)},
@@ -459,13 +572,18 @@ class State:
             "exposures": [{"deployment_id": d, "advisory_id": a,
                            "ecosystem": self.exposures[d][a]["key"][0],
                            "package": self.exposures[d][a]["key"][1],
-                           **{k: v for k, v in self.exposures[d][a].items() if k != "key"}}
+                           **{k: v for k, v in self.exposures[d][a].items()
+                              if k not in ("key", "iv")}}
                           for d, a in self.order()],
             "plans": {str(k): v for k, v in self.plans.items()},
             "day": self.day,
             "idem": self.idem,
             "changes": self.changes,
             "token_log": self.token_log,
+            "as_of_floor": self.as_of_floor,
+            "dep_hist": history,
+            "package_sets": [[list(p) for p in packages] for packages in sets],
+            "exp_hist": self.exp_hist,
         }
 
     @staticmethod
@@ -481,6 +599,40 @@ class State:
             a["ecosystem"] = "plain"
         for e in doc["exposures"]:
             e["ecosystem"] = "plain"
+        return doc
+
+    @staticmethod
+    def from_v2(doc: dict) -> dict:
+        """A stage-2 export's state as a stage-3 one: nothing requires anything, and the past
+        starts at the highest day the document records."""
+        doc = json.loads(json.dumps(doc))
+        doc["releases"] = {name: [[text, day, []] for text, day in entries]
+                           for name, entries in doc["releases"].items()}
+        days = [doc["day"]]
+        days += [d for entries in doc["releases"].values() for _, d, _ in entries]
+        days += [d for entries in doc["yanks"].values() for _, d in entries]
+        days += [f[2] for fs in doc["freezes"].values() for f in fs]
+        days += [a["published_day"] for a in doc["advisories"].values()]
+        days += [a["exploited_day"] for a in doc["advisories"].values()
+                 if a["exploited_day"] is not None]
+        days += [d["last_scan_day"] for d in doc["deployments"].values()
+                 if d["last_scan_day"] is not None]
+        days += [c["day"] for c in doc["changes"]] + [t["day"] for t in doc["token_log"]]
+        days += [int(k) for k in doc["plans"]] + [e["opened_day"] for e in doc["exposures"]]
+        floor = max(d for d in days if is_int(d))
+        doc["as_of_floor"] = floor
+        sets: dict = {}
+        doc["dep_hist"] = {}
+        for dep_id, d in doc["deployments"].items():
+            packages = tuple(tuple(p) for p in d["packages"])
+            idx = sets.setdefault(packages, len(sets))
+            doc["dep_hist"][dep_id] = [[floor, d["criticality"], list(d["windows"]),
+                                        d["last_scan_day"], idx]]
+        doc["package_sets"] = [[list(p) for p in packages] for packages in sets]
+        doc["exp_hist"] = {}
+        for e in doc["exposures"]:
+            doc["exp_hist"].setdefault(e["deployment_id"], []).append(
+                [e["advisory_id"], e["opened_day"], e["fix_by"], None])
         return doc
 
     @staticmethod
@@ -510,11 +662,11 @@ class State:
         for name, entries in doc["releases"].items():
             key = kparse(name)
             by = st.releases.setdefault(key, {})
-            for text, day in entries:
+            for text, day, requires in entries:
                 order = vorder(key[0], text)
                 if order is None or order in by or not is_int(day):
                     raise ValueError("release")
-                by[order] = [text, day]
+                by[order] = [text, day, need_requires(key[0], key[1], requires)]
         for name, entries in doc["yanks"].items():
             key = kparse(name)
             for text, day in entries:
@@ -533,10 +685,30 @@ class State:
         for dep_id, d in st.deployments.items():
             for key, text in d["packages"].items():
                 st.runs.setdefault(key, {})[dep_id] = vorder(key[0], text)
+        sets = [tuple((eco, name, text) for eco, name, text in packages)
+                for packages in doc["package_sets"]]
+        for dep_id, entries in doc["dep_hist"].items():
+            st.dep_hist[dep_id] = [[day, crit, tuple(windows), last, sets[idx]]
+                                   for day, crit, windows, last, idx in entries]
+        for dep_id, intervals in doc["exp_hist"].items():
+            st.exp_hist[dep_id] = [list(iv) for iv in intervals]
+        open_now: dict = {}
+        for dep_id, intervals in st.exp_hist.items():
+            for iv in intervals:
+                if iv[3] is None:
+                    if (dep_id, iv[0]) in open_now:
+                        raise ValueError("exposure history")
+                    open_now[(dep_id, iv[0])] = iv
+        if len(open_now) != len(doc["exposures"]):
+            raise ValueError("exposure history")
         for e in doc["exposures"]:
+            interval = open_now.get((e["deployment_id"], e["advisory_id"]))
+            if interval is None:
+                raise ValueError("exposure history")
             st.exposures.setdefault(e["deployment_id"], {})[e["advisory_id"]] = {
-                "key": (e["ecosystem"], e["package"]),
+                "key": (e["ecosystem"], e["package"]), "iv": interval,
                 **{k: e[k] for k in ("version", "opened_day", "fix_by")}}
+        st.as_of_floor = doc["as_of_floor"]
         st.plans = {int(k): v for k, v in doc["plans"].items()}
         st.day = doc["day"]
         st.idem = doc["idem"]
@@ -549,6 +721,35 @@ class State:
         """Referential integrity of a loaded state."""
         if not is_int(self.day) or self.day < 0:
             raise ValueError("day")
+        if not is_int(self.as_of_floor) or not 0 <= self.as_of_floor <= self.day:
+            raise ValueError("as_of floor")
+        if set(self.dep_hist) != set(self.deployments) or not set(self.exp_hist) <= set(self.deployments):
+            raise ValueError("history")
+        for dep_id, dep in self.deployments.items():
+            entries = self.dep_hist[dep_id]
+            if not entries or any(not is_int(e[0]) or e[0] < -1 or e[0] > self.day
+                                  for e in entries) \
+                    or any(a[0] > b[0] for a, b in zip(entries, entries[1:])):
+                raise ValueError("history days")
+            _, crit, windows, last, packages = entries[-1]
+            if crit != dep["criticality"] or list(windows) != list(dep["windows"]) \
+                    or last != dep["last_scan_day"] \
+                    or {(e, n): t for e, n, t in packages} != dep["packages"] \
+                    or len(packages) != len(dep["packages"]):
+                raise ValueError("history does not end at the current record")
+            for e in entries:
+                if not is_int(e[1]) or not 1 <= e[1] <= 5 or len(e[2]) == 0:
+                    raise ValueError("history entry")
+                for eco, name, text in e[4]:
+                    if eco not in ECOSYSTEMS or vorder(eco, text) is None \
+                            or not PACKAGE_RE.fullmatch(name):
+                        raise ValueError("history package")
+        for dep_id, intervals in self.exp_hist.items():
+            for advisory_id, opened, fix_by, closed in intervals:
+                if advisory_id not in self.advisories or not is_int(opened) \
+                        or not is_int(fix_by) or (closed is not None and (
+                            not is_int(closed) or closed < opened or closed > self.day)):
+                    raise ValueError("exposure history entry")
         for dep_id, dep in self.deployments.items():
             if dep["team_id"] is None or f"team:{dep['team_id']}" not in self.current:
                 raise ValueError("team")
@@ -567,7 +768,8 @@ class State:
                 text = self.deployments[dep_id]["packages"].get(key)
                 t = vorder(key[0], text) if text is not None else None
                 if t is None or not self.covers(adv, t) or e["key"] != key \
-                        or e["version"] != text \
+                        or e["version"] != text or e["iv"][1] != e["opened_day"] \
+                        or e["iv"][2] != e["fix_by"] \
                         or e["fix_by"] != self.fix_by(advisory_id, e["opened_day"]):
                     raise ValueError("exposure")
         for dep_id, dep in self.deployments.items():
@@ -1132,12 +1334,14 @@ class App:
         doc = parse_json(raw)
         try:
             if not isinstance(doc, dict) or set(doc) != {"format", "sha256", "state"} \
-                    or doc["format"] not in (FORMAT, FORMAT_V1) \
+                    or doc["format"] not in (FORMAT, FORMAT_V2, FORMAT_V1) \
                     or doc["sha256"] != digest(doc["state"]):
                 raise ValueError("not an export")
             state = doc["state"]
             if doc["format"] == FORMAT_V1:
                 state = State.from_v1(state)
+            if doc["format"] != FORMAT:
+                state = State.from_v2(state)
             st = State.load(state)
         except Exception:
             raise invalid("not a document this service exported") from None
@@ -1237,11 +1441,13 @@ class App:
 
     def do_releases(self, caller, params, query, headers, raw):
         def fields(body):
-            body = need_object(body, ("package", "version", "day"), ("ecosystem",))
+            body = need_object(body, ("package", "version", "day"), ("ecosystem", "requires"))
             eco = need_ecosystem(body)
             need_version(eco, body["version"])
-            return {"ecosystem": eco, "package": need_package(body["package"]),
-                    "version": body["version"], "day": need_day(body["day"])}
+            package = need_package(body["package"])
+            requires = need_requires(eco, package, body.get("requires", []))
+            return {"ecosystem": eco, "package": package, "version": body["version"],
+                    "day": need_day(body["day"]), "requires": requires}
 
         def execute(a):
             order = vorder(a["ecosystem"], a["version"])

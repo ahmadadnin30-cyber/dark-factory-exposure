@@ -140,7 +140,7 @@ class Ecosystems(Base):
     def test_records_carry_their_ecosystem(self):
         got = self.ok(self.rel("heron", "libz", "2.0"), 201)
         self.assertEqual(got, {"release": {"ecosystem": "heron", "package": "libz",
-                                           "version": "2.0", "day": 0}})
+                                           "version": "2.0", "day": 0, "requires": []}})
         got = self.ok(self.rel(None, "libz", "1.0.0"), 201)
         self.assertEqual(got["release"]["ecosystem"], "plain")
         adv = self.ok(self.adv("A1", "heron", "libz", [{"introduced": None, "fixed": "2.1"}]),

@@ -37,6 +37,8 @@ def free_port():
 
 
 class Service:
+    app = APP
+
     def __init__(self):
         self.data = tempfile.mkdtemp()
         self.port = free_port()
@@ -46,7 +48,7 @@ class Service:
 
     def start(self):
         env = dict(os.environ, PORT=str(self.port), DATA_DIR=self.data)
-        self.proc = subprocess.Popen([sys.executable, APP], env=env,
+        self.proc = subprocess.Popen([sys.executable, self.app], env=env,
                                      stderr=subprocess.PIPE)
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -311,7 +313,8 @@ class Exposures(Base):
         self.libz()
         e = self.exposures()["exposures"]
         self.assertEqual(e, [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain",
-                              "package": "libz", "version": "1.0.0", "opened_day": 0, "fix_by": 30,
+                              "package": "libz", "version": "1.0.0", "via": ["libz"],
+                              "opened_day": 0, "fix_by": 30,
                               "exploited": False, "overdue": False}])
         self.ok(self.s.post("/deployments/d1/scans", {"day": 4, "packages": [
             {"package": "libz", "version": "1.2.0"}]}, SCANNER))
