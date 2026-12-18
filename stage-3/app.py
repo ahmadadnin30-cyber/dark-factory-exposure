@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -935,96 +936,308 @@ class Journal:
 
 # ---- the planner ------------------------------------------------------------------------
 
-def make_plan(st: State, day: int, slots: int) -> list:
-    """Choose today's upgrades. Rules 3 and 4 hold by construction: only deployments in a
-    window and not frozen, only packages they run, one upgrade per deployment and package,
-    only released versions that are not yanked and are newer than the one running, at most
-    `slots` slots, and while a slot is free every pair with a closing option is considered.
+PLAN_DEADLINE = 0.75        # seconds of a plan before it stops searching for joint upgrade sets
+SEARCH_NODES = 3000         # nodes of the joint search per deployment and round
+SETUP_DEADLINE = 0.6        # seconds after which no further deployment is looked at
+OPTIONS_PER_END = 4         # legal closing versions kept per end of a pair's candidates
+MAX_EXTRA = 6               # upgrades a joint set may hold besides the one that closes
 
-    The unit of choice is a bundle: the upgrades of one wren, heron or crane package to one
-    version (one slot however many deployments), or a single plain upgrade (one slot). A
-    pair's worth is the loss it avoids until its deployment's next free window. Bundles are
-    taken greedily by worth, each package re-evaluated after it gives a bundle, first with
-    members that gain, then (rule 4) with any member that closes an exposure."""
-    if slots <= 0:
-        return []
-    hazard: dict = {}
 
-    def factor(advisory_id: str, j: int) -> float:
+def legal_set(st: State, run: dict, rev: dict, upgrades: dict) -> bool:
+    """Rule 3's requirement sentence for one deployment: after `upgrades` ({package key: new
+    version order}) are carried out together, every requirement of an upgraded package holds
+    and so does every requirement on an upgraded package. `run` is {package key: order} of
+    what the deployment runs and `rev` {package key: [(requiring key, low, fixed)]} the
+    requirements its running releases make. Pairs with no upgraded side are not looked at."""
+    for a, ta in upgrades.items():
+        for name, low, fixed in st.requirements(a, ta):
+            b = (a[0], name)
+            tb = upgrades.get(b)
+            if tb is None:
+                tb = run.get(b)
+                if tb is None:
+                    return False
+            if (low is not None and tb < low) or (fixed is not None and tb >= fixed):
+                return False
+    for b, tb in upgrades.items():
+        for a, low, fixed in rev.get(b, ()):
+            if a not in upgrades and ((low is not None and tb < low)
+                                      or (fixed is not None and tb >= fixed)):
+                return False
+    return True
+
+
+def reverse_requirements(st: State, run: dict) -> dict:
+    rev: dict = {}
+    for a, ta in run.items():
+        for name, low, fixed in st.requirements(a, ta):
+            rev.setdefault((a[0], name), []).append((a, low, fixed))
+    return rev
+
+
+class Planner:
+    """One plan. The unit of choice is a bundle: the upgrades of one wren, heron or crane
+    package to one version (one slot however many deployments), or a single plain upgrade
+    (one slot). A pair's worth is the loss it avoids until its deployment's next free window.
+    Bundles of single upgrades are taken greedily by worth (first those that gain, then any
+    that closes an exposure); then sets of upgrades of one deployment that are only allowed
+    together are searched for, so that no slot stays free while some set could still close an
+    open exposure (rule 4). Every step checks `legal_set` on the deployment's whole union."""
+
+    def __init__(self, st: State, day: int, slots: int):
+        self.st, self.day, self.slots = st, day, slots
+        self.started = time.monotonic()
+        self.left = slots
+        self.taken: set = set()         # (eco, package, version order) bundles taken
+        self.U: dict = {}               # deployment id -> {package key: version order}
+        self.texts: dict = {}           # (package key, order) -> text
+        self.stamp: dict = {}           # deployment id -> number of upgrades added so far
+        self.order: list = []           # (deployment id, key) in insertion order
+        self.hazard: dict = {}
+        self.segments: dict = {}
+        self.cover_cache: dict = {}
+        self.exposed_cache: dict = {}
+        self.closing_cache: dict = {}
+        self.fit_cache: dict = {}
+        self.prefix_cache: dict = {}
+        self.cand_cache: dict = {}
+        self.opened_cache: dict = {}
+        # keys any release requires, or has requirements of: legality can depend on them
+        self.involved: set = set()
+        for key, by in st.releases.items():
+            for rel in by.values():
+                if rel[2]:
+                    self.involved.add(key)
+                    for r in rel[2]:
+                        self.involved.add((key[0], r["package"]))
+
+    # -- parts ------------------------------------------------------------------------
+
+    def factor(self, advisory_id: str, j: int) -> float:
         """Expected multiplier for exploitation on day+j."""
-        a = st.advisories[advisory_id]
+        a = self.st.advisories[advisory_id]
         if a["exploited_day"] is not None:
             return 10.0
         key = (advisory_id, j)
-        if key not in hazard:
+        if key not in self.hazard:
             like = a["likelihood"] / 1000
-            alive = math.exp(-max(0, day - a["published_day"]) / 10)
+            alive = math.exp(-max(0, self.day - a["published_day"]) / 10)
             denom = 1 - like + like * alive
             residual = like * alive / denom if denom > 0 else 0.0
-            hazard[key] = 1 + 9 * residual * (1 - math.exp(-(j + 1) / 10))
-        return hazard[key]
+            self.hazard[key] = 1 + 9 * residual * (1 - math.exp(-(j + 1) / 10))
+        return self.hazard[key]
 
-    segments: dict = {}
+    def prefix(self, advisory_id: str) -> list:
+        """prefix[g] = the sum of `factor` over the first g days from today."""
+        found = self.prefix_cache.get(advisory_id)
+        if found is None:
+            found = [0.0]
+            for j in range(14):
+                found.append(found[-1] + self.factor(advisory_id, j))
+            self.prefix_cache[advisory_id] = found
+        return found
 
-    def segments_of(key: tuple) -> list:
-        """[(order, text of the newest version of a run of versions with the same
-        advisories, covering ids)], released and not yanked, oldest first."""
-        if key not in segments:
+    def cover(self, key: tuple, t) -> frozenset:
+        """The advisories whose ranges contain version order `t` of package `key`."""
+        found = self.cover_cache.get((key, t))
+        if found is None:
+            st = self.st
+            found = frozenset(a for a in st.by_package.get(key, ())
+                              if st.covers(st.advisories[a], t))
+            self.cover_cache[(key, t)] = found
+        return found
+
+    def candidates(self, key: tuple, running, whole: bool) -> list:
+        """[(order, text, covering ids)] released, not yanked and newer than `running`,
+        oldest first. Unless `whole`, only the newest version of each run of versions with the
+        same advisories (the others cannot differ for a package no requirement mentions)."""
+        found = self.cand_cache.get((key, whole))
+        if found is None:
+            st = self.st
             gone = st.yanks.get(key, {})
             out: list = []
             for t in sorted(o for o in st.releases.get(key, ()) if o not in gone):
-                cover = frozenset(a for a in st.by_package.get(key, ())
-                                  if st.covers(st.advisories[a], t))
-                entry = (t, st.releases[key][t][0], cover)
-                if out and out[-1][2] == cover:
+                entry = (t, st.releases[key][t][0], self.cover(key, t))
+                if not whole and out and out[-1][2] == entry[2]:
                     out[-1] = entry
                 else:
                     out.append(entry)
-            segments[key] = out
-        return segments[key]
+            found = self.cand_cache[(key, whole)] = (out, [e[0] for e in out])
+        out, orders = found
+        return out if running is None else out[bisect.bisect_right(orders, running):]
 
-    groups: dict = {}   # group id -> [pair]; a pair is [deployment id, key, options, done]
-    for dep_id in sorted(st.exposures):
-        dep = st.deployments[dep_id]
-        if day % 7 not in dep["windows"] or st.frozen(dep_id, day):
-            continue
-        gap = next((k for k in range(1, 15)
-                    if (day + k) % 7 in dep["windows"] and not st.frozen(dep_id, day + k)), 14)
-        crit = dep["criticality"]
-        by_key: dict = {}
-        for advisory_id, e in st.exposures[dep_id].items():
-            by_key.setdefault(e["key"], {})[advisory_id] = e
-        for key in sorted(by_key):
-            exposed = by_key[key]
-            running = st.runs[key][dep_id]
-            held_cost = {}
-            for advisory_id, e in exposed.items():
-                sev = st.advisories[advisory_id]["severity"]
-                held_cost[advisory_id] = crit * sev * sum(
-                    factor(advisory_id, j) * (5 if day + j > e["fix_by"] else 1)
-                    for j in range(gap))
-            options = {}
-            for t, text, cover in segments_of(key):
-                if t <= running:
-                    continue
-                closes = any(a not in cover for a in exposed)
-                gain = sum(c for a, c in held_cost.items() if a not in cover)
-                new = sum(crit * st.advisories[a]["severity"]
-                          * sum(factor(a, j) for j in range(gap))
-                          for a in cover if a not in exposed)
-                options[t] = (text, gain - new, closes)
-            if any(o[2] for o in options.values()):
-                gid = (key[0], key[1], dep_id if key[0] == "plain" else "")
-                groups.setdefault(gid, []).append([dep_id, key, options, False])
+    def closing(self, key: tuple, exposed: frozenset, running) -> list:
+        """The candidates of `key` newer than `running` that close one of the advisories."""
+        whole = key in self.involved
+        found = self.closing_cache.get((key, exposed, whole))
+        if found is None:
+            found = [e for e in self.candidates(key, None, whole)
+                     if any(a not in e[2] for a in exposed)]
+            self.closing_cache[(key, exposed, whole)] = found
+        orders = [e[0] for e in found]
+        return found[bisect.bisect_right(orders, running):]
 
-    def best(gid: tuple, phase: int):
+    def some_legal(self, dep_id: str, key: tuple, closing: list) -> list:
+        """At most OPTIONS_PER_END legal candidates from each end of `closing` (the oldest and
+        the newest ones are the ones a plan wants); any one legal candidate keeps rule 4 met."""
+        low, high = [], []
+        i, j = 0, len(closing) - 1
+        while i <= j and (len(low) < OPTIONS_PER_END or len(high) < OPTIONS_PER_END):
+            if len(low) < OPTIONS_PER_END:
+                if self.fits(dep_id, key, closing[i][0]):
+                    low.append(closing[i])
+                i += 1
+            if i <= j and len(high) < OPTIONS_PER_END:
+                if self.fits(dep_id, key, closing[j][0]):
+                    high.append(closing[j])
+                j -= 1
+        out = {e[0]: e for e in low + high}
+        return [out[t] for t in sorted(out)]
+
+    def window_open(self, dep_id: str) -> bool:
+        dep = self.st.deployments[dep_id]
+        return self.day % 7 in dep["windows"] and not self.st.frozen(dep_id, self.day)
+
+    def gap(self, dep_id: str) -> int:
+        dep, st = self.st.deployments[dep_id], self.st
+        return next((k for k in range(1, 15)
+                     if (self.day + k) % 7 in dep["windows"]
+                     and not st.frozen(dep_id, self.day + k)), 14)
+
+    def exposed(self, dep_id: str, key: tuple) -> dict:
+        """{advisory id: (exposure, loss until the deployment's next free window)} for the
+        open exposures of the deployment on `key`."""
+        grouped = self.exposed_cache.get(dep_id)
+        if grouped is None:
+            st, gap = self.st, self.gap_of[dep_id]
+            crit = st.deployments[dep_id]["criticality"]
+            grouped = {}
+            for advisory_id, e in st.exposures.get(dep_id, {}).items():
+                pre = self.prefix(advisory_id)
+                late = min(gap, max(0, e["fix_by"] - self.day + 1))   # first day that is overdue
+                loss = crit * st.advisories[advisory_id]["severity"] \
+                    * (pre[gap] + 4 * (pre[gap] - pre[late]))
+                grouped.setdefault(e["key"], {})[advisory_id] = (e, loss)
+            self.exposed_cache[dep_id] = grouped
+        return grouped.get(key, {})
+
+    def opened(self, dep_id: str, advisory_id: str) -> float:
+        """The loss until the deployment's next free window of an exposure to the advisory
+        that is not open yet."""
+        found = self.opened_cache.get((dep_id, advisory_id))
+        if found is None:
+            st = self.st
+            found = st.deployments[dep_id]["criticality"] \
+                * st.advisories[advisory_id]["severity"] \
+                * self.prefix(advisory_id)[self.gap_of[dep_id]]
+            self.opened_cache[(dep_id, advisory_id)] = found
+        return found
+
+    def net(self, dep_id: str, key: tuple, t, cover: frozenset) -> float:
+        """What moving `key` on `dep_id` to version order `t` is worth until the deployment's
+        next free window: the loss it avoids less the loss of the exposures it opens."""
+        exposed = self.exposed(dep_id, key)
+        total = 0.0
+        for advisory_id, (_, loss) in exposed.items():
+            if advisory_id not in cover:
+                total += loss
+        for advisory_id in cover:
+            if advisory_id not in exposed:
+                total -= self.opened(dep_id, advisory_id)
+        return total
+
+    def closes(self, dep_id: str, key: tuple, cover: frozenset) -> bool:
+        return any(a not in cover for a in self.exposed(dep_id, key))
+
+    def cost(self, key: tuple, t) -> int:
+        """Slots adding this upgrade to the plan takes."""
+        if key[0] == "plain":
+            return 1
+        return 0 if (key[0], key[1], t) in self.taken else 1
+
+    def fits(self, dep_id: str, key: tuple, t) -> bool:
+        """Rule 3's requirement sentence for the deployment's union with this upgrade."""
+        if key not in self.involved:
+            return True
+        stamp = self.stamp.get(dep_id, 0)
+        if not stamp:       # nothing else in the plan for this deployment yet
+            run = self.run[dep_id]
+            for name, low, fixed in self.st.requirements(key, t):
+                tb = run.get((key[0], name))
+                if tb is None or (low is not None and tb < low) \
+                        or (fixed is not None and tb >= fixed):
+                    return False
+            for a, low, fixed in self.rev[dep_id].get(key, ()):
+                if (low is not None and t < low) or (fixed is not None and t >= fixed):
+                    return False
+            return True
+        seen = self.fit_cache.get((dep_id, key, t))
+        if seen is not None and seen[0] == stamp:
+            return seen[1]
+        union = dict(self.U.get(dep_id, ()))
+        union[key] = t
+        ok = legal_set(self.st, self.run[dep_id], self.rev[dep_id], union)
+        self.fit_cache[(dep_id, key, t)] = (stamp, ok)
+        return ok
+
+    def add(self, dep_id: str, key: tuple, t, text: str) -> None:
+        if key[0] == "plain":
+            self.left -= 1
+        elif (key[0], key[1], t) not in self.taken:
+            self.taken.add((key[0], key[1], t))
+            self.left -= 1
+        self.U.setdefault(dep_id, {})[key] = t
+        self.texts[(key, t)] = text
+        self.order.append((dep_id, key))
+        self.stamp[dep_id] = self.stamp.get(dep_id, 0) + 1
+
+    # -- the plan ---------------------------------------------------------------------
+
+    def run_plan(self) -> list:
+        st = self.st
+        if self.slots <= 0:
+            return []
+        self.run: dict = {}
+        self.rev: dict = {}
+        self.gap_of: dict = {}
+        groups: dict = {}   # group id -> [pair]; a pair is [deployment id, key, options, done]
+        for dep_id in sorted(st.exposures):
+            if not self.window_open(dep_id):
+                continue
+            if time.monotonic() - self.started > SETUP_DEADLINE:
+                break       # out of time: plan what has been looked at (never past 1 s)
+            dep = st.deployments[dep_id]
+            self.run[dep_id] = {k: vorder(k[0], text) for k, text in dep["packages"].items()}
+            self.rev[dep_id] = reverse_requirements(st, self.run[dep_id])
+            self.gap_of[dep_id] = self.gap(dep_id)
+            by_key: dict = {}
+            for advisory_id, e in st.exposures[dep_id].items():
+                by_key.setdefault(e["key"], {})[advisory_id] = e
+            for key in sorted(by_key):
+                options = {}
+                exposed = self.exposed(dep_id, key)
+                closing = self.closing(key, frozenset(exposed), self.run[dep_id][key])
+                legal_ones = [e for e in closing if self.fits(dep_id, key, e[0])] \
+                    if len(closing) <= 2 * OPTIONS_PER_END else \
+                    self.some_legal(dep_id, key, closing)
+                for t, text, cover in legal_ones:
+                    options[t] = (text, self.net(dep_id, key, t, cover), True)
+                if options:
+                    gid = (key[0], key[1], dep_id if key[0] == "plain" else "")
+                    groups.setdefault(gid, []).append([dep_id, key, options, False])
+        self.greedy(groups)
+        self.joint()
+        return self.finish()
+
+    def best(self, groups: dict, gid: tuple, phase: int):
         """The best bundle of a group: (worth, version order, text, member pairs)."""
         tally: dict = {}
         for pair in groups[gid]:
             if pair[3]:
                 continue
+            dep_id, key = pair[0], pair[1]
             for t, (text, net, closes) in pair[2].items():
-                if not closes or (phase == 1 and net <= 0):
+                if not closes or (phase == 1 and net <= 0) or not self.fits(dep_id, key, t):
                     continue
                 entry = tally.setdefault(t, [0.0, text, []])
                 entry[0] += net
@@ -1034,36 +1247,207 @@ def make_plan(st: State, day: int, slots: int) -> list:
         t = max(tally, key=lambda o: (tally[o][0], o))
         return tally[t][0], t, tally[t][1], tally[t][2]
 
-    upgrades: list = []
-    left = slots
-    taken: set = set()      # (group, version order) bundles already in the plan: one slot each
-    for phase in (1, 2):
-        heap = []
-        for gid in groups:
-            found = best(gid, phase)
-            if found:
-                heap.append((-found[0], gid))
-        heapq.heapify(heap)
-        while left > 0 and heap:
-            _, gid = heapq.heappop(heap)
-            found = best(gid, phase)
-            if not found:
+    def greedy(self, groups: dict) -> None:
+        for phase in (1, 2):
+            heap = []
+            for gid in groups:
+                found = self.best(groups, gid, phase)
+                if found:
+                    heap.append((-found[0], gid))
+            heapq.heapify(heap)
+            while self.left > 0 and heap:
+                _, gid = heapq.heappop(heap)
+                found = self.best(groups, gid, phase)
+                if not found:
+                    continue
+                _, t, text, members = found
+                for pair in members:
+                    pair[3] = True
+                    self.add(pair[0], pair[1], t, text)
+                again = self.best(groups, gid, phase)
+                if again:
+                    heapq.heappush(heap, (-again[0], gid))
+            if self.left <= 0:
+                break
+
+    # -- sets of upgrades that are only allowed together --------------------------------
+
+    def joint(self) -> None:
+        """Rule 4: while a slot is free, take a set of upgrades of one deployment that rule 3
+        allows together with what the plan already has there and that closes an open exposure.
+        A deployment's search result stays good until the plan gains an upgrade of its own."""
+        if self.left <= 0:
+            return
+        st = self.st
+        found: dict = {}        # deployment id -> (stamp, [(worth, set)])
+        for phase in (1, 2):
+            while self.left > 0:
+                best = None
+                for dep_id in sorted(self.run):
+                    if time.monotonic() - self.started > PLAN_DEADLINE:
+                        return
+                    cached = found.get(dep_id)
+                    if cached is None or cached[0] != self.stamp.get(dep_id, 0):
+                        cached = (self.stamp.get(dep_id, 0), self.search(dep_id))
+                        found[dep_id] = cached
+                    for members, worth in cached[1]:
+                        extra = sum(self.cost(k, t) for k, t, _ in members)
+                        if extra > self.left or (phase == 1 and worth <= 0):
+                            continue
+                        rank = (-(worth / extra if extra else 1e18 + worth), len(members),
+                                dep_id, [(k, t) for k, t, _ in members])
+                        if best is None or rank < best[0]:
+                            best = (rank, dep_id, members)
+                if best is None:
+                    break
+                for key, t, text in best[2]:
+                    self.add(best[1], key, t, text)
+
+    def search(self, dep_id: str) -> list:
+        """[(members, worth)] for sets of upgrades of `dep_id` that closes an open exposure
+        and is legal together with the plan's upgrades there; those with the fewest upgrades
+        found within the node budget and the free slots. A member is (key, order, text)."""
+        st = self.st
+        run, rev, u0 = self.run[dep_id], self.rev[dep_id], self.U.get(dep_id, {})
+        versions: dict = {}
+
+        def newer(key):
+            if key not in versions:
+                versions[key] = self.candidates(key, run[key], True)
+            return versions[key]
+
+        seeds = []
+        for key in sorted({e["key"] for e in st.exposures[dep_id].values()}):
+            if key not in u0:
+                seeds += [(key, e[0]) for e in self.closing(
+                    key, frozenset(self.exposed(dep_id, key)), run[key])]
+        if not seeds:
+            return []
+        nodes = [0]
+        results: list = []
+
+        def violation(union: dict):
+            """The first requirement of `union` that fails: (unassigned package, wanted
+            check) or False when it cannot be mended."""
+            for a in sorted(union):
+                for name, low, fixed in st.requirements(a, union[a]):
+                    b = (a[0], name)
+                    tb = union.get(b, run.get(b))
+                    if tb is None or (low is not None and tb < low) \
+                            or (fixed is not None and tb >= fixed):
+                        if b in union or b not in run:
+                            return False
+                        return ("b", b, low, fixed)
+            for b in sorted(union):
+                tb = union[b]
+                for a, low, fixed in rev.get(b, ()):
+                    if a not in union and ((low is not None and tb < low)
+                                           or (fixed is not None and tb >= fixed)):
+                        return ("a", a, b, tb)
+            return None
+
+        def extend(assign: dict, spent: int, room: int, cost: int) -> None:
+            if nodes[0] >= SEARCH_NODES or time.monotonic() - self.started > PLAN_DEADLINE:
+                return
+            nodes[0] += 1
+            union = {**u0, **assign}
+            bad = violation(union)
+            if bad is None:
+                results.append(dict(assign))
+                return
+            if bad is False or room <= spent:
+                return
+            if bad[0] == "b":
+                _, b, low, fixed = bad
+                options = [(t, text) for t, text, _ in newer(b)
+                           if (low is None or t >= low) and (fixed is None or t < fixed)]
+                who = b
+            else:
+                _, a, b, tb = bad
+                options = []
+                for t, text, _ in newer(a):
+                    ok = True
+                    for name, low, fixed in st.requirements(a, t):
+                        if (a[0], name) == b and ((low is not None and tb < low)
+                                                  or (fixed is not None and tb >= fixed)):
+                            ok = False
+                    if ok:
+                        options.append((t, text))
+                who = a
+            for t, text in options:
+                price = self.cost(who, t)
+                if cost + price > self.left:
+                    continue
+                assign[who] = t
+                extend(assign, spent + 1, room, cost + price)
+                del assign[who]
+
+        for room in range(MAX_EXTRA + 1):
+            for seed in seeds:
+                price = self.cost(*seed)
+                if price > self.left:
+                    continue
+                extend({seed[0]: seed[1]}, 0, room, price)
+            if results:
+                break
+            if nodes[0] >= SEARCH_NODES:
+                break
+        out, seen = [], set()
+        for assign in results:
+            ident = frozenset(assign.items())
+            if ident in seen:
                 continue
-            _, t, text, members = found
-            if (gid, t) not in taken:
-                taken.add((gid, t))
-                left -= 1
-            for pair in members:
-                pair[3] = True
-                upgrades.append({"deployment_id": pair[0], "ecosystem": pair[1][0],
-                                 "package": pair[1][1], "version": text})
-            again = best(gid, phase)
-            if again:
-                heapq.heappush(heap, (-again[0], gid))
-        if left <= 0:
-            break
-    upgrades.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
-    return upgrades
+            seen.add(ident)
+            members = []
+            worth = 0.0
+            for key, t in sorted(assign.items()):
+                text = st.releases[key][t][0]
+                members.append((key, t, text))
+                worth += self.net(dep_id, key, t, self.cover(key, t))
+            out.append((members, worth))
+        return out
+
+    # -- the end ----------------------------------------------------------------------
+
+    def finish(self) -> list:
+        """Re-validate the plan; drop the newest upgrades of anything that fails (a plan
+        must never break rule 3)."""
+        while True:
+            bad = self.broken()
+            if bad is None:
+                break
+            for i in range(len(self.order) - 1, -1, -1):
+                if bad == "slots" or self.order[i][0] == bad:
+                    dep_id, key = self.order.pop(i)
+                    del self.U[dep_id][key]
+                    break
+        upgrades = [{"deployment_id": d, "ecosystem": k[0], "package": k[1],
+                     "version": self.texts[(k, self.U[d][k])]} for d, k in self.order]
+        upgrades.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
+        return upgrades
+
+    def broken(self):
+        """None when the plan satisfies rule 3, else "slots" or the offending deployment."""
+        st = self.st
+        groups = set()
+        for dep_id, ups in self.U.items():
+            if not ups:
+                continue
+            if not self.window_open(dep_id):
+                return dep_id
+            for key, t in ups.items():
+                run = self.run[dep_id].get(key)
+                if run is None or t <= run or t not in st.releases.get(key, {}) \
+                        or t in st.yanks.get(key, {}):
+                    return dep_id
+                groups.add((dep_id,) + key if key[0] == "plain" else (key[0], key[1], t))
+            if not legal_set(st, self.run[dep_id], self.rev[dep_id], ups):
+                return dep_id
+        return "slots" if len(groups) > self.slots else None
+
+
+def make_plan(st: State, day: int, slots: int) -> list:
+    return Planner(st, day, slots).run_plan()
 
 
 # ---- the dashboard ----------------------------------------------------------------------
