@@ -100,3 +100,59 @@ Hard checks to unit-test: groups ≤ slots; ≤1 per (dep,pkg); every upgrade st
 
 ## 7. Layout
 Keep single-file `app.py` or split `versions.py` (comparators), `planner.py`, `dashboard.py` if easier. Dockerfile/RUN.md unchanged. Do not touch `stage-1/`.
+
+---
+# Stage 3 design delta (stage-1 and stage-2 design above still apply)
+
+Spec: `spec/stage-3.md` (§ refs: "Req" = Requirements, "Top" = Top-level packages, "Plans", "Past" = Reading the past, "Upg" = Upgrades, "Pol" = A starting policy). Keep one process, one global lock, WAL + fsync, single image. No new dependencies.
+
+## 1. Releases and `requires`
+- Release body gains optional `requires`: list of 0..10 objects with EXACTLY `package` (name regex) and `range` (as §3, bounds in the release's ecosystem, both keys required, `introduced < fixed` by order). Unknown key (incl. `ecosystem`), `null`, non-list, >10, package == the release's own package, same package twice → 422. The target package needs no release. Omitted and `[]` are the same record (`[]`) but different bodies for idempotency (canonical JSON, §12 unchanged).
+- Stored `releases[key][order] = [text, day, requires]` where `requires = [(pkg_name, low_order|None, fixed_order|None, range_as_published)]` kept in request order. The release response and every later view always carry `requires` (`[]` if none), ranges as published.
+- Same-version re-release stays 409 `already_released` whatever `requires` says.
+
+## 2. Requirement graph and `via` (derived, never stored)
+- For a deployment, `runs = {pkg_key: order}` (current or as-of snapshot). Edge `A -> B` iff A is run, the RELEASE of A's running version lists `B.package` (same ecosystem), and B is run. Whether the range holds is irrelevant (CEO default 1). A yanked running release still counts.
+- top-level = run packages with no incoming edge. `via(P)` = top-level packages in the reverse-reachable set of P (visited set; includes P if top-level), as names, sorted as strings, deduped. Cycles: a cycle not reachable from a top-level node yields `[]`; cycle members below a top-level node yield that node. Compute the reverse reachability once per (deployment, snapshot) with a memo: `via_map(dep_snapshot) -> {pkg_key: [names]}`; ≤30 nodes, trivial cost.
+- Every exposure view (GET /exposures for team and ops, as-of too) gets `via` computed from the view's own snapshot of the deployment. The dashboard is unchanged.
+
+## 3. History for `as_of` (decision a)
+Chosen: append-only history inside State, rebuilt by WAL replay; no checkpoints of whole state, no per-day deltas.
+- `dep_hist[dep_id]`: list of entries `(day, criticality, windows, last_scan_day, packages)`; entry 0 is the reset/import base (day = -1 for reset, = the import floor for a stage-2 import). Appended by `apply_scan` (`packages` is the same immutable tuple/mapping object the current state uses; unchanged scan content shares the previous tuple) and `apply_change`. Same-day entries are all kept; lookup = bisect on `day` taking the LAST entry with `day <= as_of`. Days are non-decreasing because stale_time refuses lower ones (invariant to assert in `State.check`).
+- `exp_hist`: list of exposure intervals `{dep, adv, opened_day, fix_by, closed_day|None}` appended in `open_exposure` and closed in `close_exposure`. An exposure is visible at `D` iff `opened_day <= D` and (`closed_day is None` or `closed_day > D`) — an exposure opened and closed on the same day is invisible at end of that day; closed-and-reopened is a new interval. `version` = the version text in `dep_hist` at D for the package; `via` from the same snapshot; `exploited = exploited_day is not None and exploited_day <= D`; `overdue = D > fix_by`; weight on day D uses criticality from the snapshot.
+- Current-state paths keep using the live indexes (no regression). as_of paths: filter intervals by D, dep and ecosystem, sort by (dep, adv), apply `after`/`limit`. Cost O(#intervals) ≤ ~ (300 deps x 600 adv) worst 180k intervals worst case but realistic << that; sorting ≤ 1 s budget: keep intervals pre-bucketed per deployment (`exp_hist[dep]`) so `deployment_id` filter is cheap, and iterate only deployments of the caller's team. If profiling shows >300 ms at max volume, add a per-day index (day -> intervals opened/closed that day), not before.
+- Memory at max volume: snapshots ≤ 300 deps x up to 180 scans x ≤30 pkgs; scan packages are tuples of references to interned (key, order, text) triples; budget ~200-300 MB worst case, within 3 GiB. Dedup equal consecutive packages tuples.
+- Summary as-of: `day = as_of`, counts/risk from the visible exposures with weights on D (§11). `as_of == highest` MUST equal the response without `as_of` (invariant test).
+- Floor: `State.as_of_floor` = 0 after reset or a stage-3 import; = the highest day recorded by a stage-2 document after importing it. `as_of` valid iff int, `floor <= as_of <= state.day` (plain decimal string, same parser as `limit`; repeated or empty param → 422). On GET /exposures validation order: 401/403, deployment_id 404, `limit`, `after`, (`ecosystem`), `as_of` → all 422. GET /deployments/{id}: 401/403, path 404, then `as_of` 422.
+
+## 4. Export/import (decision b)
+- Export `format = "exposure-state/3"`: stage-2 content + `requires` in releases + `dep_hist` + `exp_hist` + `as_of_floor`, sha256 as before. Import accepts `/3`, `/2`, `/1` (chain: /1 -> /2 migration unchanged, then /2 -> /3 migration).
+- `/2` -> `/3` migration on a scratch State: every release gets `requires: []`; every package keeps its ecosystem; idem table copied VERBATIM (stored responses must not gain `requires`/`via`); `dep_hist` = one base entry per deployment with day = floor and the document's current criticality/windows/packages/last_scan_day; `exp_hist` = one open interval per exported open exposure (`opened_day`, `fix_by` as exported); `as_of_floor = max(doc.day, every day-valued field the document records: release/advisory/exploited/yank/freeze/scan/change/plan days, opened_day)`; plans, freezes, yanks, tokens, held tokens, highest day copied. Then normal `load` + `check()`; reject on any failure with 422, state untouched; journal the migrated /3 dump as one snapshot.
+- A stage-3 dump must round-trip history exactly: export -> import -> `as_of` for every day returns identical bodies.
+
+## 5. Planner (decision c): rules 3, 4 and the policy
+### 5.1 Legality of a deployment's upgrade set U (the single predicate everything uses)
+`legal(dep, U)`: `U` = {pkg -> new_order}, each target released, not yanked, strictly newer than running, dep windows contain the day and not frozen (stage-2 rules). Let `ver(P)` = new order if P in U else running order; `rel(P)` the release at `ver(P)`. Run set unchanged. Then for every pair (A, requirement r of rel(A) naming B) where A in U or B in U: B must be run and `ver(B)` inside r's range. Pairs with neither side upgraded are never checked (CEO default 3); a pair that is broken today but repaired by U is fine. U is the UNION of the plan's existing upgrades for that deployment and the candidate additions (default 4). Intermediate states are not considered (carried out together).
+
+### 5.2 Slots
+Slot cost of a plan = `#distinct (eco, pkg, order)` over non-plain upgrades + `#upgrades` of plain packages (stage 2, unchanged). Adding set S costs only the groups not already taken.
+
+### 5.3 Joint-set search `closing_sets(dep, plan_state, budget)`
+Goal: find sets S (packages not already upgraded in the plan for dep) such that `legal(dep, existing_U ∪ S)`, new slots ≤ `budget`, and at least one upgrade in S closes an open exposure of dep not already closed by the plan's upgrades.
+- Candidate versions per package: released, non-yanked, newer than running, ascending. Seed = (pkg, v) where v is outside all ranges of some still-open advisory on pkg.
+- Repair search (not blind subset enumeration): assign seed; find a violated constraint involving an assigned package (`legal` pair test); branch on the OTHER package of that pair: set it to each candidate version (oldest first) that satisfies that pair (or, if the other package is the seed's counterpart already assigned, re-pick), recursing; also allow re-picking the version of an already assigned package only once per branch to avoid thrash. Visited-set on the frozen assignment.
+- Iterative deepening on `|S|` (1, 2, ... up to the number of run packages connected to the seed through requirement edges of any candidate release, cap 8); the first depth with a legal S gives "fewest upgrades". Among sets of equal size prefer fewest new slots, then smallest versions, then lexicographic (eco, pkg).
+- Cost control: node cap per (deployment, seed) (~5000) and a plan-wide deadline (~0.5 s of the 1 s budget). The deadline only cuts rule-4 *extension* searching and quality searching; single-upgrade legality and the structure below are always evaluated. Dense-requirement worst cases are not expected in the hidden data; known gap if cut.
+
+### 5.4 Plan algorithm (correctness floor = the starting policy)
+1. Run the stage-2 greedy on single upgrades but only with upgrades `legal(dep, existing_U + that upgrade)` (a lone upgrade that breaks a requirement is not allowed).
+2. For each deployment still having open exposures not closed by the plan, with remaining slots `R > 0`, run 5.3; take the best set by value (value as in stage-2 horizon score, summed over S; ties per 5.3), add it, recompute `R`, repeat until no deployment yields a set (rule 4). Free riders: legal members of already-taken shared groups may be added with zero new slots (also via joint sets).
+3. Never emit an illegal plan: the final plan is re-validated with `legal` for every deployment and slot count; on violation drop upgrades by reverse insertion until valid (debug assertion in tests, release fallback only).
+4. Policy oracle (tests only): implement the spec's starting policy exactly (walk; oldest closing legal version; when a walk adds nothing, first listed exposure closable by a legal set of its deployment, fewest upgrades, walk again) as `tests/policy_oracle.py`. Our planner need not emit the same upgrades but must be maximal (rule 4) and legal, and its `loss` on seeded quarters must be <= the oracle's.
+5. Rule 4 verifier (tests only): brute force over per-deployment subsets for small fleets: if slots used < `slots` then no legal S (budget R) closes an open exposure.
+
+## 6. Idempotency, ordering, durability
+- No new endpoints. `requires` is part of the release body in key comparison and WAL. Order of checks unchanged; `as_of` 422 follows `limit`/`after`; 404 path ids before any 422. Journal ops unchanged; replay rebuilds history. Compaction snapshots are `/3` dumps (include history). `kill -9` durability test must cover scans + as_of after restart.
+
+## 7. Layout
+Keep `app.py`; if split, `planner.py` (legal, search), `history.py` (as-of views). Dockerfile/RUN.md unchanged. Do not touch stage-1/ or stage-2/.

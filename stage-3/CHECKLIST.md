@@ -1,147 +1,66 @@
-# Exposure stage 2 — requirement checklist (stage-1 lines R01–R51 carry over; stage-2 lines S01–S35 below)
+# Exposure stage 3 — requirement checklist (stage-1 R01–R51 and stage-2 S01–S35 carry over; stage-3 lines T01–T40 below; A = amendments)
 
-Section refs are to the stage-1 spec (stage-2 lines: stage-2.md headings). Status maintained by Architect. Reviewer APPROVED 6eb55fc: harness stage 1 8/8 + stage 2 12/12 isolated (rev-s2-r2), comparator probe 0 failures, Playwright dashboard probe, stage-1 export import with verbatim replay, kill -9 durability, yank/freeze/slot-sharing checks. Known gaps listed at the end.
+Section names refer to `spec/stage-3.md` (Req, Top, Plans, Past, Upg, Pol); §n refer to stage-1. Status maintained by Architect; all lines open until Reviewer approves.
 
-## Rules and scope (§1)
-- R01 (§1.1) What a deployment runs changes ONLY through a scan. Releases, advisories, changes, plans, exploit flags, tokens never alter it. — met (6eb55fc)
-- R02 (§1.2) Exposure holds iff deployment runs advisory.package at a version inside ANY of the advisory's ranges. — met (6eb55fc)
-- R03 (§1.3,§10) Plan upgrade only if: deployment's windows contain `day mod 7`; deployment runs the package; target is a RELEASED version strictly NEWER than the running one. — met (6eb55fc)
-- R04 (§1.3,§10) Plan has ≤ `slots` upgrades and ≤1 per (deployment, package). `slots` 0 → 201 with empty `upgrades`. — met (6eb55fc)
-- R05 (§1.4) Maximality: plan has < slots upgrades only if NO remaining allowed upgrade (R03 + not already planned for that dep/pkg) would close an open exposure. — met (6eb55fc)
-- R06 (§1.5,§9) `fix_by` is fixed when the exposure opens; never changes (not by criticality/window changes, exploit flag, scan that keeps it open at another in-range version). — met (6eb55fc)
-- R07 (§1,§2) Every operation correct under up to 50 concurrent requests and retries (all state transitions serialised; no lost update, no half-applied scan/import/reset). — met (6eb55fc)
+## Amendments to earlier lines
+- A1 R03/R04/R05/S14–S18: rule 3 gains the joint-requirement sentence (T20), rule 4 is replaced by the joint-set rule (T23). Slot accounting (S14) unchanged.
+- A2 S02/S23: exposure views gain `via`; release records gain `requires`; export format is `exposure-state/3` (T08, T30).
 
-## Delivery / limits / durability (§2)
-- R08 (§2) `Dockerfile` + `RUN.md` in stage-1/; one command builds and starts with no manual setup; honours `-e PORT=<port>`; needs no network at run time. — met (6eb55fc)
-- R09 (§2) `/health` 200 within 60 s of start. Per-request ≤1 s (≤10 s for `/_test/reset`, `/_test/import`) at max volume (20 teams, 300 deployments, 100 pkgs, 3000 releases, 600 advisories, 30 pkgs/deployment, 180 days). — met (6eb55fc)
-- R10 (§2) State survives container restart incl. `kill -9`: every response already sent (success OR recorded refusal) stays true; data on disk (use a data dir, declare VOLUME). Response is sent only AFTER its state change is fsynced. — met (6eb55fc)
+## Work item WI-1 — requires, `via`, export /3, stage-2 import (Req, Top, Upg)
+Acceptance: release with `requires` accepted/validated; records always show `requires`; every exposure carries correct `via`; export/import round-trips; stage-2 doc imports with replay verbatim.
+- T01 (Req) `requires` optional on `POST /releases`: list of ≤10 objects exactly `{package, range}`. >10, `null`, non-list, unknown key (incl. `ecosystem`), missing key → 422.
+- T02 (Req) Each requirement's `package` matches the name regex; it names a package OTHER than the release's own (equal → 422); at most once per release (duplicate → 422). Target need not have a release.
+- T03 (Req) Requirement `range` per §3 in the release's ecosystem order: both keys required, bounds valid versions of that ecosystem (≤64 chars), `introduced` older than `fixed` (equal/newer → 422); both null allowed.
+- T04 (Req) Release record and response always have `requires` (`[]` when none or omitted), in request order, range bounds as published. Same-version re-release → 409 `already_released` regardless of `requires`.
+- T05 (Req, §12) Idempotency: omitted `requires` vs `[]` are different bodies (same key → 409 `idempotency_key_reuse`); same body replays; compare by canonical JSON.
+- T06 (Req) "requires on a deployment": a package requires another on a deployment when the RELEASE of the version it runs lists it. Evaluated at read time from the running version's release (a rescan to another version changes the edges).
+- T07 (Top) Edge A→B iff A is run, A's running release lists B, and B is run (holds or not is irrelevant). Top-level = run packages with no incoming edge. Requirements to packages not run are not edges.
+- T08 (Top) Every exposure (ops and team views, GET /exposures, as_of too) has `via`: top-level packages from which the exposure's package is reachable along edges, itself included when top-level; package names, string order, no repeats; `[]` when none.
+- T09 (Top) Cycle handling: A↔B with no top-level above → `via` `[]` for both; with top-level T requiring A → `["T"]`; self-loop impossible (T02). Diamond/duplicate paths yield no duplicates. `via` is updated by a rescan (changed packages/versions) without changing `opened_day`/`fix_by`.
+- T10 (Top) Requirements stay within one ecosystem: `via` of an exposure in `heron` lists only `heron` names; a same-named package in another ecosystem is never a node.
+- T11 (Upg) `POST /_test/import` accepts stage-2 exports (`exposure-state/2`, valid sha256): releases get `requires: []`, packages keep ecosystems, highest day/plans/freezes/yanks/tokens/held tokens/idem continue; quarter continues from the export.
+- T12 (Upg) Responses completed before the export replay VERBATIM (no `requires`/`via` added); key reuse with different body/path → 409; stage-1 documents still import (chain /1→/2→/3). Anything else → 422, state untouched.
+- T13 (Upg) Stage-3 export is `exposure-state/3` including history; export→import (also across process restart) reproduces every GET, including as_of (T31).
+- T14 (§2,§12) Release with `requires`, scans, import survive `kill -9`; replay deterministic.
 
-## Days, versions, names (§3)
-- R11 (§3) Every state-changing request carries `day`: int ≥ 0 (bool, float, string, negative, missing → 422). — met (6eb55fc)
-- R12 (§3) `day` < highest accepted day → 409 `stale_time`, nothing changes. `day` == highest is fine. — met (6eb55fc)
-- R13 (§3) Highest accepted day rises only on a 200/201 response; refusals and idempotent replays never move it. Reset → 0. — met (6eb55fc)
-- R14 (§3) Window membership: `day mod 7 ∈ windows`. — met (6eb55fc)
-- R15 (§3) Version = `MAJOR.MINOR.PATCH`, 3 ints ≤9 digits each, no leading zero (`0` ok), nothing else (no spaces, no `+`, no trailing newline, no 4th part). Else 422. — met (6eb55fc)
-- R16 (§3) Versions compared numerically per component (1.10.0 > 1.9.0). — met (6eb55fc)
-- R17 (§3,§7) Range `{introduced, fixed}` each version|null, BOTH keys required, no others; inside iff (introduced null or v ≥ introduced) and (fixed null or v < fixed). Both versions and introduced ≥ fixed → 422. Both null allowed. — met (6eb55fc)
-- R18 (§3) package `^[a-z0-9][a-z0-9-]{0,63}$`; ids `^[A-Za-z0-9_.:-]{1,64}$` (use full-match, not `$`). Order of names/ids = plain string comparison. — met (6eb55fc)
+## Work item WI-2 — planner: rules 3/4 joint upgrades, starting policy (Plans, Pol)
+Acceptance: no emitted plan violates rule 3 incl. joint requirement sentence; maximal per new rule 4; brute-force verifier passes on small random fleets; loss ≤ policy oracle on seeded quarters; plan call ≤1 s at max volume.
+- T20 (Plans r3) After a deployment's upgrades in the plan are applied together, every requirement of an upgraded package (of its NEW release) holds, and every requirement on an upgraded package (from any run package's post-upgrade release, upgraded or not) holds. "Holds" = target is run at a version inside the range (a target the deployment does not run → does not hold).
+- T21 (Plans r3) Only pairs with at least one upgraded side are checked; untouched broken pairs are ignored; an upgrade that repairs a currently broken requirement is allowed. Check is on the UNION of the plan's upgrades for that deployment evaluated at post-upgrade versions (intermediate states ignored).
+- T22 (Plans r3) All stage-2 constraints remain: window, not frozen, runs package, target released + not yanked + strictly newer (by ecosystem order), ≤1 upgrade per (deployment, package), ≤ `slots` slots with shared slots (S14).
+- T23 (Plans r4) A plan takes fewer than `slots` slots only when NO set of upgrades of one deployment, that rule 3 allows to be added to the plan together (union with its existing upgrades, new slot cost ≤ remaining), would close an open exposure not already closed by the plan. A single lone upgrade being illegal does not excuse the plan; the joint set must be searched.
+- T24 (Plans) Spec example: libz/api/worker 1.0.0; both clients require libz <1.1.0; advisory on libz <1.1.0; api 2.0.0 requires libz ≥1.1.0; worker 2.0.0 requires libz [1.1.0, 2.0.0); libz 1.1.0 and 2.0.0 released; window, 3 slots → plan upgrades all three (libz→1.1.0, api→2.0.0, worker→2.0.0), NOT libz 2.0.0. 2 slots → empty plan (exposure may stay open). 1 slot/0 slots → empty.
+- T25 (Plans) An upgrade may close one exposure while opening another (not forbidden); closing means the advisory's ranges do not contain the new version (S19).
+- T26 (Pol) Starting-policy semantics as test oracle: ranked walk (weight desc, dep id, adv id); an upgrade is added only if rule 3 allows adding it to the plan; version = oldest that closes the exposure and that rule 3 allows; nothing closes → passed over; after an add walk again; when a walk adds nothing take the first listed exposure closable by a rule-3-legal SET of its deployment, add such a set with the fewest upgrades, walk again; stop when none.
+- T27 (Plans) Joint search bounded: node cap per (deployment, seed) and plan deadline; legality (T20–T22) is never skipped; every emitted plan is re-validated before returning. Plan call ≤1 s at 300 deployments x 30 packages, 600 advisories, 3,000 releases with `requires` on many releases.
+- T28 (Plans) Cycles in the requires graph (A requires B, B requires A) terminate (visited sets); mutual requirements force both to be upgraded together or neither.
+- T29 (Plans) Determinism and order: `upgrades` sorted as in stage 2; slots 0 → 201 with `[]`; one plan per day (409) unchanged.
 
-## Runtime contract (§4)
-- R19 (§4) `GET /health` → 200 once ready (no auth). — met (6eb55fc)
-- R20 (§4) Error body `{"error":{"code","message"}}` with the status. Codes used: validation_failed, unauthenticated, forbidden, not_found, stale_time, already_released, already_exists, already_exploited, unknown_release, already_planned, token_taken, idempotency_key_reuse. — met (6eb55fc)
-- R21 (§4) 422 validation_failed: malformed JSON, non-object body, missing field, wrong type, out-of-range, unknown field in the body OR in a nested object (ranges, packages entries, reset teams/deployments entries). — met (6eb55fc)
-- R22 (§4) Unknown id in a path → 404 not_found. — met (6eb55fc)
-- R23 (§4) Check order, first failure wins: token (401) → caller allowed (403) → path ids (404) → body/headers incl. Idempotency-Key (422) → key repeat/reuse (§12) → stale_time (409) → state (409/404 e.g. unknown_release, already_*, unknown team in /tokens body). — met (6eb55fc)
-- R24 (§4) `POST /_test/reset` (no auth): body per §4 (teams[{team_id,token}], deployments[{deployment_id,team_id,criticality 1..5,windows non-empty distinct 0..6}], feed_token, scanner_token, ops_token; no extra fields; ids/tokens unique non-empty strings; tokens unique across all roles; every deployment.team_id listed) → 204. Replaces ALL state (releases, advisories, scans, plans, exposures, idempotency keys, held-token history); highest day 0. Invalid → 422, state untouched. — met (6eb55fc)
+## Work item WI-3 — history: `as_of` on exposures, summary, deployments (Past)
+Acceptance: `as_of` at every day 0..highest reproduces what the live endpoint returned at end of that day (differential test against a recorded timeline); `as_of==highest` equals the no-`as_of` response; <1 s at max volume.
+- T31 (Past) `as_of`: plain decimal integer 0..highest accepted day on `GET /exposures`, `GET /summary`, `GET /deployments/{id}`; non-integer, negative, empty, `+1`, `1.0`, repeated, or > highest → 422 `validation_failed`.
+- T32 (Past) Validation order on `GET /exposures`: 401/403, `deployment_id` 404 (incl. other team's), then `limit` and `after` 422s, then `as_of` 422 (any 422 has the same code; relative order matters only against 404). On the other two: token, role, path 404, then `as_of`.
+- T33 (Past) State as at end of `as_of`: after EVERY accepted request with `day <= as_of`, nothing later; same-day requests all included (final state of that day). Scans, changes, advisories, releases, exploit flags all honoured by day.
+- T34 (Past) As-of exposures: those open at end of the day; `opened_day`/`fix_by` unchanged; `version` and `via` as they were then; `exploited` iff `exploited_day <= as_of`; `overdue` iff `as_of > fix_by`. An exposure opened and closed the same day is absent; closed then reopened later is the new exposure with its own `opened_day`.
+- T35 (Past) Every other query parameter applies as without `as_of` (`deployment_id`, `ecosystem`, `limit`, `after`, `has_more`, team scoping, ordering).
+- T36 (Past) As-of summary: `day = as_of`; `open_exposures`, `overdue`, `exploited_open`, `risk` from those exposures; weights on day `as_of` (§11): criticality the deployment had then x severity x10 if `exploited_day <= as_of` x5 if `as_of > fix_by`. Unqualified summary unchanged (highest day).
+- T37 (Past) As-of deployment: criticality and windows it had at end of that day (changes with `day <= as_of`), packages and `last_scan_day` of its latest scan up to that day (`null`/`[]` when none), `team_id`/`deployment_id` as always; team callers still 404 for other teams.
+- T38 (Upg) After a stage-2 import, `as_of` must be >= the highest `day` the document records (floor); lower → 422; days at or above the floor work with the imported state as base; reset and stage-3 imports have floor 0.
+- T39 (Past) History survives restart and compaction (replay of WAL and of `/3` snapshots): as_of answers identical before and after `kill -9`.
+- T40 (§2) Memory/CPU at max volume (180 days, 300 deployments, 30 packages per scan each day, 600 advisories): as_of calls ≤1 s, memory within 3 GiB.
 
-## Callers (§5)
-- R25 (§5) Every endpoint except `/health` and `/_test/*` needs `Authorization: Bearer <token>`; missing/unknown → 401. Known token not allowed → 403: feed = POST releases, advisories, exploited; scanner = POST scans; team = GET own deployments + exposures; ops = POST plans, changes, tokens + GET any deployment, exposures, advisory, summary. — met (6eb55fc)
-- R26 (§5) Team asking for another team's deployment (GET /deployments/{id}, GET /exposures?deployment_id=) → 404 not_found, never 403; team's exposure list contains only own deployments'. — met (6eb55fc)
-- R27 (§5) `POST /tokens` (ops): body = `token` (non-empty string), `day`, and exactly one target selector; anything else → 422. Success 200 `{"token":{<selector echoed>,"day":d}}`, never the token. Unknown team → 404 (state-stage). — met (6eb55fc)
-- R28 (§5) `token_taken` 409 if the token is held by ANY caller now OR EVER held one (rotated-away tokens, reset tokens, own current token). — met (6eb55fc)
-- R29 (§5) After rotation the old token → 401, new token acts as that caller; caller's idempotency keys unaffected. — met (6eb55fc)
+## Work item WI-4 — integration, regression, delivery
+Acceptance: Reviewer's stage-1/2/3 harness runs; stage-1/stage-2 behaviours unchanged except documented amendments; image builds; kill -9 test; dashboard unaffected.
+- T41 Regression: all R/S lines still pass (stage-2 test suites + new tests); stage-2-shaped requests (no `requires`, no `as_of`) behave as before except responses gain `requires` and `via`.
+- T42 Dashboard unchanged and still exposes S25–S32 (ignoring `via`).
+- T43 Dockerfile/RUN.md in `stage-3/` build and start with one command; `PORT` honoured; `/health` <60 s; data volume kept across restart.
+- T44 Tests added in `stage-3/tests/`: requires validation, via (incl. cycle/diamond/rescan), joint planner (T24 plus brute-force rule-4 verifier and policy oracle), as_of differential, import /2 compat, export round-trip.
 
-## Releases / advisories (§6, §7)
-- R30 (§6) `POST /releases` {package,version,day} → 201 {"release":{package,version,day}}; same package+version → 409 already_released. A package exists once released. — met (6eb55fc)
-- R31 (§7) `POST /advisories` → 201 with `published_day`=day, `exploited_day` null; ranges 1..10 entries; severity int 0..100; likelihood int 0..1000; package need not be released; duplicate advisory_id → 409 already_exists. — met (6eb55fc)
-- R32 (§7,§9) Publishing an advisory opens exposures (opened_day = advisory's `day`) for every deployment already running the package in range. — met (6eb55fc)
-- R33 (§7) `POST /advisories/{id}/exploited` {day} → 200 advisory with exploited_day=day; already flagged → 409 already_exploited; unknown id → 404. `GET /advisories/{id}` (ops) → {"advisory":{…}}. — met (6eb55fc)
-
-## Deployments, scans, changes (§8)
-- R34 (§8) `POST /deployments/{id}/scans` {day,packages:[{package,version}]}: list REPLACES what runs; empty list = nothing; duplicate package → 422; any package+version unreleased → 409 unknown_release with NO change. Sets last_scan_day=day. Response `{"deployment":{…}}`. — met (6eb55fc)
-- R35 (§8) `GET /deployments/{id}` returns deployment_id, team_id, criticality, windows, packages (sorted by package), last_scan_day (null before first scan). Team: own only; ops: any. — met (6eb55fc)
-- R36 (§8) `POST /deployments/{id}/changes` {day, criticality?, windows?} at least one of the two, each validated per §4; effective immediately (record, weights, later plans); does not move fix_by of open exposures. — met (6eb55fc)
-
-## Exposures (§9)
-- R37 (§9) Exposure opens on the day rule 2 starts to hold (scan day or advisory publication day), closes when it stops holding; re-holding later = NEW exposure with new opened_day/fix_by. — met (6eb55fc)
-- R38 (§9) Scan that moves a deployment between two in-range versions keeps the SAME exposure (opened_day, fix_by unchanged) and `version` shows the version now run. — met (6eb55fc)
-- R39 (§9) Exposure JSON fields exactly: deployment_id, advisory_id, package, version, opened_day, fix_by, exploited, overdue. — met (6eb55fc)
-- R40 (§9) fix_by = opened_day + 7 (sev ≥90), +30 (70..89), +90 (40..69), +180 (<40). — met (6eb55fc)
-- R41 (§9) `exploited` true iff advisory has exploited_day (dynamic); `overdue` true iff highest accepted day > fix_by (dynamic). — met (6eb55fc)
-- R42 (§9) `GET /exposures` → {"exposures":[…],"has_more"}: open only, sorted by deployment_id then advisory_id; `deployment_id` filter; `limit` 1..500 default 100; `after`=`<dep>/<adv>` continues strictly after (target need not exist); has_more exact. Unknown deployment_id (or other team's, for a team) → 404; bad limit / malformed after (not exactly two valid ids joined by `/`) → 422; 404 checked before 422. Team sees own only. — met (6eb55fc)
-
-## Plans (§10)
-- R43 (§10) `POST /plans` (ops) {day,slots 0..1000} → 201 {"plan":{day,slots,upgrades:[{deployment_id,package,version}]}}; second plan for a day (different key) → 409 already_planned (after stale check). A plan changes no running version (R01). Plan day raises highest day like any 201. — met (6eb55fc)
-- R44 (§10) An upgrade "closes an exposure" iff advisory's ranges don't contain the upgrade's version (R05 uses this). — met (6eb55fc)
-
-## Risk (§11)
-- R45 (§11) weight(d) = criticality(d) × severity × (10 if exploited_day ≤ d else 1) × (5 if d > fix_by else 1), d = highest accepted day, criticality as currently stored. Exact integer arithmetic. — met (6eb55fc)
-- R46 (§11) `GET /summary` (ops) → {day,open_exposures,overdue,exploited_open,risk}; day = highest accepted day. — met (6eb55fc)
-
-## Retries (§12)
-- R47 (§12) Idempotency-Key header (1..200 chars) required on POST releases, advisories, exploited, scans, changes, tokens, plans; missing/empty/too long → 422. — met (6eb55fc)
-- R48 (§12) Keys scoped to the CALLER (feed / scanner / ops), not the token. Same key + same path + same body → first response replayed (status+body), no state change; includes first-response refusals (stale_time, already_*, unknown_release, 404 unknown team…). Same key + different body or different path → 409 idempotency_key_reuse. — met (6eb55fc)
-- R49 (§12) Replay is recognised before stale_time and after body validation; replays survive restart and export/import. Only responses produced at/after the key stage are recorded (401/403/path-404/422 are not). — met (6eb55fc)
-
-## State transfer (§13)
-- R50 (§13) `GET /_test/export` → JSON; `POST /_test/import` → 204; restores teams, deployments (current values), current + held tokens, releases, advisories (incl. exploited), scans, changes, open exposures (opened_day), plans, highest day, idempotency records. Behaviour after import is identical to the exporter. — met (6eb55fc)
-- R51 (§13) Import of a document the service didn't produce (wrong shape, wrong marker/checksum, inconsistent refs) → 422, nothing changed. Import durable across restart too. — met (6eb55fc)
-
-## Quality (§11, §14 — not a requirement, drives score)
-- Q1 Plans should beat §14 on quarter loss (see DESIGN.md §Planner). Must never break R03–R05. — implemented; loss vs §14 NOT measured by Reviewer (known gap, Engineer's comparison runs pending)
-
----
-# Stage 2 additions (spec: stage-2.md; §refs "Eco/Ver/Plans/Yanks/Freezes/Upgrades/Dash" are its headings)
-
-## Amendments to stage-1 lines
-- A1 R03/R04/R05 now count SLOTS (S14–S18) and exclude yanked releases and frozen days. R15–R17 become per-ecosystem (S07–S13). R30 `already_released` and R34 `unknown_release` use "same version" (S08). R35/R39/R43 gain `ecosystem` (S02). R42 gains `ecosystem` param (S04). R50/R51 gain stage-1 import (S23).
-
-## Ecosystems (Eco)
-- S01 (Eco) `ecosystem` optional on release, advisory, each scan `packages[]` entry, yank. Absent → `plain`. Any other value (null, "", wrong case, non-string, unknown name) → 422. — met (6eb55fc)
-- S02 (Eco) Every record naming a package carries `ecosystem` (also for plain): release, advisory (+GET advisory), deployment `packages[]`, exposure, plan `upgrades[]`, yank answer. — met (6eb55fc)
-- S03 (Eco) Deployment `packages` ordered by ecosystem string, then package string (plain code-point comparison). — met (6eb55fc)
-- S04 (Eco) `GET /exposures?ecosystem=` ∈ {plain,wren,heron,crane}; else (incl. empty value) 422. Combines with deployment_id/limit/after; order of checks: 404 deployment before 422 params. — met (6eb55fc)
-- S05 (Eco) A package is (ecosystem, name): same name in two ecosystems = two packages with separate releases, advisories, exposures, runs, plan groups. A scan may list both; listing the same (ecosystem, name) twice → 422. — met (6eb55fc)
-
-## Versions (Ver)
-- S07 (Ver) Per-ecosystem syntax; text not a version of the ecosystem, or > 64 chars → 422, in releases, range bounds (advisory's ecosystem), scan entries, yanks. — met (6eb55fc)
-- S08 (Ver) "Same version" = neither older. Used by: already_released (409 on same-version release even if written differently), unknown_release (scan, yank), range membership, `introduced` strictly older than `fixed` (equal-by-order → 422), "newer than running", exposure holding/closing. — met (6eb55fc)
-- S09 (Ver) Text preserved as given: release as released; ranges as published; deployment `packages` and exposure `version` as the LATEST scan wrote (updated also when the exposure stays open); upgrade names the release as released; yank answer names the release as released. — met (6eb55fc)
-- S10 (plain) as R15/R16. — met (6eb55fc)
-- S11 (wren) `N.N.N[-pre][+build]`; pre/build = dot-separated identifiers of `[0-9A-Za-z-]+`; in pre-release an all-digit identifier must be a NUMBER (≤9 digits, no leading zero) else 422; empty identifiers invalid. Order: N.N.N; no-pre NEWER than pre; pre compare left to right: numeric vs numeric by number, alnum vs alnum by string, NUMERIC NEWER than alnum (literal spec; reverse of semver); prefix-shorter older; build ignored (`1.0.0+a` same version as `1.0.0`). — met (6eb55fc)
-- S12 (heron) `[N!]N(.N){0,4}[suffix]`, suffix ∈ `a|b|rc`+N or `.post`N / `.dev`N; epoch default 0; release compared padded with zeros (`2.0`=`2.0.0.0.0`; sixth component invalid); suffix order dev < a < b < rc < none < post, same kind by number. `0!2.0` = `2.0`. — met (6eb55fc)
-- S13 (crane) `[N:]upstream[-revision]`; upstream starts with digit; upstream/revision chars `0-9A-Za-z.+~`; every digit run ≤ 9 digits, leading zeros allowed; absent revision = `0`; epoch is a NUMBER (no leading zero). Compare epoch, upstream, revision via alternating non-digit/digit runs: digit runs as numbers (empty = 0); non-digit runs char by char with `~` < end-of-run < letters < `.` < `+` (letters by string; NOTE `.` < `+` is the spec's order, not ASCII). `1.2`=`1.2-0`=`0:1.2`=`1.02`; `1.0~rc1`<`1.0`; `1.0.1`<`1.0+`. — met (6eb55fc)
-
-## Plans
-- S14 (Plans) Slot accounting: all upgrades of one non-plain (ecosystem, package) to the same version (same by order) share ONE slot regardless of deployment count; each plain upgrade = own slot. Total slots ≤ `slots`. — met (6eb55fc)
-- S15 (Plans) ≤ 1 upgrade per (deployment, ecosystem, package). — met (6eb55fc)
-- S16 (Plans) Maximality in slots: slots taken < `slots` ⇒ no remaining allowed upgrade that closes an open exposure and fits (a free-rider on an already-taken shared slot always fits). — met (6eb55fc)
-- S17 (Yanks/Plans) Upgrade target must be released, NOT yanked (as of plan time), strictly newer (by order) than the running version. — met (6eb55fc)
-- S18 (Freezes/Plans) A deployment frozen on the plan's day (from ≤ day ≤ until of any freeze) has no upgrade, whatever its windows. — met (6eb55fc)
-- S19 (Plans) An upgrade closes an exposure iff advisory ranges (in ecosystem order) do not contain the version. — met (6eb55fc)
-
-## Yanks
-- S20 (Yanks) `POST /yanks` (feed): `{ecosystem?,package,version,day}` exactly; 200 `{"yank":{ecosystem,package,version-as-released,day}}`. Version not released (same-version lookup) → 409 unknown_release; already yanked → 409 already_yanked. Key required; replay; stale_time before state. Raises highest day on 200. — met (6eb55fc)
-- S21 (Yanks) A yank changes nothing else: scans may still report a yanked release, exposures/running versions unchanged; only plan eligibility changes. — met (6eb55fc)
-
-## Freezes
-- S22 (Freezes) `POST /freezes` (team own, ops): `{deployment_id,from,until,day}` exactly; ints; `from ≥ day`, `until ≥ from` else 422; 201 `{"freeze":{deployment_id,from,until,day}}`. Unknown/other-team deployment → 404 (never 403 for a team). Feed/scanner → 403. Key required; replay; stale_time; raises highest day. Several freezes per deployment allowed; frozen on every day of each (inclusive). — met (6eb55fc)
-
-## Upgrades (import)
-- S23 (Upgrades) `POST /_test/import` accepts a stage-1 export (`format "exposure-state/1"`, valid sha256): every package becomes `plain`; day, plans, tokens (current + held), exposures (opened_day/fix_by kept), scans, changes continue. Still 422 + no change for a foreign/tampered doc. Stage-2 export/import round-trips ecosystems, yanks, freezes, idempotency records. — met (6eb55fc)
-- S24 (Upgrades) After importing a stage-1 doc, a request repeating a completed key (same caller, path, body) returns the stored stage-1 response VERBATIM (no `ecosystem` added); a key reused with different body/path → 409 idempotency_key_reuse. — met (6eb55fc)
-
-## Dashboard
-- S25 (Dash) `GET /dashboard` no token → 200 HTML; no reference to any other host (no CDN/fonts/analytics), all JS/CSS inline or served by the service. — met (6eb55fc)
-- S26 (Dash) `dashboard-token` text input; `dashboard-open` button reads `/summary` + `/exposures?limit=50[&ecosystem=]` with `Authorization: Bearer <token>`; `dashboard-refresh` button rereads keeping token and filter. — met (6eb55fc)
-- S27 (Dash) `dashboard-error` visible with a message when the token is not the ops token (401 or 403); NO `summary-*` / `exposure-*` shown with it; absent/hidden otherwise (and after a later success). — met (6eb55fc)
-- S28 (Dash) Before `dashboard-open` succeeds no `summary-*` or `exposure-*` element is visible (use `hidden`, or don't render). — met (6eb55fc)
-- S29 (Dash) `summary-day|open-exposures|overdue|exploited-open|risk` = the five `/summary` fields as plain decimal integers (no separators, no spaces, no units). — met (6eb55fc)
-- S30 (Dash) `exposures-ecosystem` `<select>` with exactly 5 options, values `""`,`plain`,`wren`,`heron`,`crane`; choosing reloads exposures for that ecosystem. — met (6eb55fc)
-- S31 (Dash) `exposures` container's children are exactly the rows: first 50 of `GET /exposures` in order for the chosen ecosystem; row testid `exposure-{deployment_id}/{advisory_id}`; sub-elements `-package` (`heron libz`), `-version` (exposure `version` text), `-due` (`fix_by` integer), `-state` (`exploited` > `overdue` > `open`). — met (6eb55fc)
-- S32 (Dash) Rendering uses `textContent` (versions are user text); works with ids containing `. : - _`. — met (6eb55fc)
-
-## New-endpoint pipeline and durability
-- S33 (§4,§12) Yanks/freezes follow R23 order: 401 → 403 → body 422 (incl. Idempotency-Key) → [freeze: deployment 404] → key replay/409 reuse → stale_time → state. Only key-stage-and-later responses recorded. — met (6eb55fc)
-- S34 (§2) Yanks, freezes, ecosystems survive kill -9 restart (journaled before response). — met (6eb55fc)
-- S35 (§9,§11) Exposure/weight/summary logic unchanged but evaluated with ecosystem order; summary/risk unaffected by yanks/freezes. — met (6eb55fc)
-
-## Quality (not required)
-- Q2 Plans exploit shared slots (one slot closes many deployments); free-riders added when a bundle is chosen; frozen/yanked never chosen. — implemented; Engineer measured 51% lower loss than §14 (seed 1), not independently verified.
-
-## Known gaps at 6eb55fc (none a failure)
-- G1 Slot-count regression (phase-2 re-pick) covered by the Engineer's unit test and a code read; Reviewer did not build the scenario independently.
-- G2 Planner loss vs §14 not independently measured (Engineer's figure only).
-- G3 CPU/memory caps (2 vCPU, 3 GiB) not enforced in review runs; hidden harness tests beyond the shipped ones unverified.
-- G4 `/tokens` body shape and `/freezes` deployment-404 placement (after the Idempotency-Key check, before replay) are the Architect's reading of ambiguous spec text.
-- G5 Free riders are added only when a bundle is chosen; once slots reach 0 a later free ride on a taken bundle is not added (quality only; rule 4 does not require it).
+## Edge cases flagged for Engineer and Reviewer
+1. A requirement whose target is not run can never hold: upgrading an owner to a release requiring a package the deployment does not run is illegal. Requirements are read from the release, so a package at a version that lists nothing requires nothing.
+2. A requirement ON an upgraded package from a non-upgraded run package (its current release) must hold after the upgrade: that is what forces joint client upgrades.
+3. `via` is by requires edges not by holding; a broken requirement still links the packages.
+4. As_of at a day where a rescan happened later the same day: same-day last state wins; plan days do not change deployments (only scans do).
+5. Stage-2 import: before the floor no history exists; the base entry carries the exported current values.
+6. Same-version re-release with different `requires` is still 409; two same-version releases written differently cannot differ in `requires`.
+7. Rule 4 "open exposure" excludes those already closed by the plan's existing upgrades of that deployment (my reading; flag if Reviewer disagrees).
