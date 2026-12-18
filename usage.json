@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/adnin/darkfactory",
+  "sessions": 4,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 610,
+      "cache_write": 1485496,
+      "cache_read": 46645003,
+      "output": 398425,
+      "first": "2026-12-17T00:31:53.012Z",
+      "last": "2026-12-17T13:45:45.012Z",
+      "sessions": 4
+    }
+  }
+}
