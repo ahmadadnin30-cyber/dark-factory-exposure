@@ -308,7 +308,7 @@ class State:
                 "team_id": d["team_id"], "criticality": d["criticality"],
                 "windows": list(d["windows"]), "packages": {}, "last_scan_day": None}
             st.dep_hist[d["deployment_id"]] = [[-1, d["criticality"], tuple(d["windows"]),
-                                                None, ()]]
+                                                None, (), []]]
         return st
 
     def set_token(self, caller: str, token: str) -> None:
@@ -463,10 +463,14 @@ class State:
         packages = {}
         for p in a["packages"]:
             packages[(p.get("ecosystem", "plain"), p["package"])] = p["version"]
+        before = dep["packages"]
         dep["packages"] = packages
         dep["last_scan_day"] = day
+        delta = [[k[0], k[1], t] for k, t in packages.items() if before.get(k) != t] \
+            + [[k[0], k[1], None] for k in before if k not in packages]
         self.note(a["deployment_id"], day, dep, tuple(sorted((k[0], k[1], t)
-                                                             for k, t in packages.items())))
+                                                             for k, t in packages.items())),
+                  delta)
         holding = {}
         for key, text in packages.items():
             t = vorder(key[0], text)
@@ -497,13 +501,15 @@ class State:
         self.note(a["deployment_id"], a["day"], dep, self.dep_hist[a["deployment_id"]][-1][4])
         self.raise_day(a["day"])
 
-    def note(self, dep_id: str, day: int, dep: dict, packages: tuple) -> None:
-        """Append what the deployment looked like at the end of `day` so far."""
+    def note(self, dep_id: str, day: int, dep: dict, packages: tuple, delta=None) -> None:
+        """Append what the deployment looked like at the end of `day` so far, and what changed
+        in its packages since the entry before (a list of [ecosystem, package, version or
+        null], or None when nothing did)."""
         hist = self.dep_hist[dep_id]
         if hist[-1][4] == packages:
-            packages = hist[-1][4]      # share the tuple
+            packages, delta = hist[-1][4], None      # share the tuple
         hist.append([day, dep["criticality"], tuple(dep["windows"]), dep["last_scan_day"],
-                     packages])
+                     packages, delta])
 
     def apply_token(self, a: dict) -> None:
         self.set_token(a["caller"], a["token"])
@@ -660,23 +666,7 @@ class State:
         """[[day, criticality, windows, last_scan_day, packages]]: the first entry lists its
         packages as [ecosystem, package, version]; a later one lists what changed since the
         entry before ([.., null] for a package no longer run) or is null when nothing did."""
-        out = []
-        before: dict = {}
-        previous = None
-        for day, crit, windows, last, packages in entries:
-            if previous is None:
-                delta = [list(p) for p in packages]
-                before = {(e, n): t for e, n, t in packages}
-            elif packages is previous:
-                delta = None
-            else:
-                now = {(e, n): t for e, n, t in packages}
-                delta = [[e, n, t] for (e, n), t in now.items() if before.get((e, n)) != t] \
-                    + [[e, n, None] for (e, n) in before if (e, n) not in now] or None
-                before = now
-            previous = packages
-            out.append([day, crit, list(windows), last, delta])
-        return out
+        return [[e[0], e[1], list(e[2]), e[3], e[5]] for e in entries]
 
     @staticmethod
     def load_history(entries: list) -> list:
@@ -684,19 +674,24 @@ class State:
         now: dict = {}
         current: tuple = ()
         for i, (day, crit, windows, last, delta) in enumerate(entries):
-            if i == 0:
-                if not isinstance(delta, list):
-                    raise ValueError("history")
-                now = {(e, n): t for e, n, t in delta}
-                current = tuple(sorted((e, n, t) for (e, n), t in now.items()))
-            elif delta is not None:
-                for e, n, t in delta:
-                    if t is None:
-                        now.pop((e, n))
+            if i == 0 and not isinstance(delta, list):
+                raise ValueError("history")
+            if delta is not None:
+                if i == 0:
+                    now = {}
+                for eco, name, text in delta:
+                    if eco not in ECOSYSTEMS or not PACKAGE_RE.fullmatch(name) \
+                            or (text is None and i == 0):
+                        raise ValueError("history package")
+                    if text is None:
+                        now.pop((eco, name))
+                    elif vorder(eco, text) is None:
+                        raise ValueError("history version")
                     else:
-                        now[(e, n)] = t
+                        now[(eco, name)] = text
                 current = tuple(sorted((e, n, t) for (e, n), t in now.items()))
-            out.append([day, crit, tuple(windows), last, current])
+            out.append([day, crit, tuple(windows), last, current,
+                        None if delta is None else [list(d) for d in delta]])
         return out
 
     @staticmethod
@@ -836,7 +831,7 @@ class State:
                                   for e in entries) \
                     or any(a[0] > b[0] for a, b in zip(entries, entries[1:])):
                 raise ValueError("history days")
-            _, crit, windows, last, packages = entries[-1]
+            _, crit, windows, last, packages, _ = entries[-1]
             if crit != dep["criticality"] or list(windows) != list(dep["windows"]) \
                     or last != dep["last_scan_day"] \
                     or {(e, n): t for e, n, t in packages} != dep["packages"] \
@@ -845,10 +840,6 @@ class State:
             for e in entries:
                 if not is_int(e[1]) or not 1 <= e[1] <= 5 or len(e[2]) == 0:
                     raise ValueError("history entry")
-                for eco, name, text in e[4]:
-                    if eco not in ECOSYSTEMS or vorder(eco, text) is None \
-                            or not PACKAGE_RE.fullmatch(name):
-                        raise ValueError("history package")
         for dep_id, intervals in self.exp_hist.items():
             for advisory_id, opened, fix_by, closed in intervals:
                 if advisory_id not in self.advisories or not is_int(opened) \
@@ -1864,8 +1855,10 @@ class App:
         return 204, None
 
     def export(self):
-        state = self.st.dump()
-        return 200, {"format": FORMAT, "sha256": digest(state), "state": state}
+        text = canonical(self.st.dump())     # one pass: the digest and the answer share it
+        sealed = hashlib.sha256(text.encode()).hexdigest()
+        return 200, Raw("application/json",
+                        f'{{"format":"{FORMAT}","sha256":"{sealed}","state":{text}}}'.encode())
 
     def import_(self, raw):
         doc = parse_json(raw)
