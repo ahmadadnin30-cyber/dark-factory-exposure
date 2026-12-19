@@ -22,9 +22,8 @@ def running(st, dep_id):
     return {k: app.vorder(k[0], t) for k, t in dep["packages"].items()}
 
 
-def holds(st, run, final, owner, name, low, fixed):
-    """One requirement of `owner` on `name` holds when `name` is run at a version inside."""
-    b = (owner[0], name)
+def holds(st, run, final, b, low, fixed):
+    """One requirement on package `b` holds when `b` is run at a version inside the range."""
     if b not in run:
         return False
     v = final[b]
@@ -43,10 +42,8 @@ def legal(st, dep_id, upgrades):
             return False
         final[key] = t
     for a in run:
-        for name, low, fixed in st.requirements(a, final[a]):
-            b = (a[0], name)
-            if (a in upgrades or b in upgrades) and not holds(st, run, final, a, name, low,
-                                                               fixed):
+        for b, low, fixed in st.requirements(a, final[a]):
+            if (a in upgrades or b in upgrades) and not holds(st, run, final, b, low, fixed):
                 return False
     return True
 

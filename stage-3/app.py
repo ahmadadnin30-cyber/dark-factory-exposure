@@ -177,8 +177,9 @@ def need_requires(ecosystem: str, own: str, x) -> list:
 
 
 def parse_requires(ecosystem: str, requires: list) -> tuple:
-    """((package name, introduced order or None, fixed order or None), ...) in listed order."""
-    return tuple((r["package"],
+    """(((ecosystem, package), introduced order or None, fixed order or None), ...) in listed
+    order."""
+    return tuple(((ecosystem, r["package"]),
                   None if r["range"]["introduced"] is None
                   else vorder(ecosystem, r["range"]["introduced"]),
                   None if r["range"]["fixed"] is None
@@ -287,6 +288,10 @@ class State:
         self._order = None
         self._via: dict = {}        # packages tuple -> {package key: [top-level names]}
         self._requires: dict = {}   # (package key, version order) -> parsed requirements
+        self._rev: dict = {}        # packages tuple -> {package key: [(requirer, low, fixed)]}
+        self.epoch = 0              # moves whenever releases, yanks or advisories change
+        self.plan_cache: dict = {}  # what planning can keep between plans, for one epoch
+        self.plan_epoch = -1
 
     # -- setup ------------------------------------------------------------------------
 
@@ -338,6 +343,13 @@ class State:
         found = self.releases.get(key, {}).get(order)
         return found[0] if found else None
 
+    def planning_cache(self) -> dict:
+        """A dict the planner keeps its per-package lists in; emptied whenever the releases,
+        yanks or advisories change."""
+        if self.plan_epoch != self.epoch:
+            self.plan_cache, self.plan_epoch = {}, self.epoch
+        return self.plan_cache
+
     def requirements(self, key: tuple, order) -> tuple:
         """Parsed requirements of one release (see `parse_requires`)."""
         found = self._requires.get((key, order))
@@ -360,8 +372,7 @@ class State:
         reached = set()
         for key, text in run.items():
             out = []
-            for name, _, _ in self.requirements(key, vorder(key[0], text)):
-                other = (key[0], name)
+            for other, _, _ in self.requirements(key, vorder(key[0], text)):
                 if other in run:
                     out.append(other)
                     reached.add(other)
@@ -391,13 +402,16 @@ class State:
 
     def apply_release(self, a: dict) -> None:
         key = (a.get("ecosystem", "plain"), a["package"])
-        self.releases.setdefault(key, {})[vorder(key[0], a["version"])] = [
-            a["version"], a["day"], a.get("requires", [])]
+        order = vorder(key[0], a["version"])
+        self.releases.setdefault(key, {})[order] = [a["version"], a["day"], a.get("requires", [])]
+        self._requires[(key, order)] = parse_requires(key[0], a.get("requires", []))
+        self.epoch += 1
         self.raise_day(a["day"])
 
     def apply_yank(self, a: dict) -> None:
         key = (a.get("ecosystem", "plain"), a["package"])
         self.yanks.setdefault(key, {})[vorder(key[0], a["version"])] = a["day"]
+        self.epoch += 1
         self.raise_day(a["day"])
 
     def apply_freeze(self, a: dict) -> None:
@@ -414,6 +428,7 @@ class State:
         self.attach(adv)
         self.advisories[adv["advisory_id"]] = adv
         self.by_package.setdefault(key, []).append(adv["advisory_id"])
+        self.epoch += 1
         for dep_id, t in self.runs.get(key, {}).items():
             if self.covers(adv, t):
                 self.open_exposure(dep_id, adv["advisory_id"], key,
@@ -1025,10 +1040,10 @@ class Journal:
 
 # ---- the planner ------------------------------------------------------------------------
 
-PLAN_DEADLINE = 0.75        # seconds of a plan before it stops searching for joint upgrade sets
-SEARCH_NODES = 3000         # nodes of the joint search per deployment and round
-SETUP_DEADLINE = 0.6        # seconds after which no further deployment is looked at
-OPTIONS_PER_END = 4         # legal closing versions kept per end of a pair's candidates
+SEARCH_NODES = 1000         # nodes of the joint search of one deployment, per search
+PLAN_NODES = 6000          # nodes of all the joint searches of one plan (a fixed work bound,
+                            # so a plan never depends on the speed of the machine)
+OPTIONS_PER_END = 2         # legal closing versions kept per end of a pair's candidates
 MAX_EXTRA = 6               # upgrades a joint set may hold besides the one that closes
 
 
@@ -1039,8 +1054,7 @@ def legal_set(st: State, run: dict, rev: dict, upgrades: dict) -> bool:
     what the deployment runs and `rev` {package key: [(requiring key, low, fixed)]} the
     requirements its running releases make. Pairs with no upgraded side are not looked at."""
     for a, ta in upgrades.items():
-        for name, low, fixed in st.requirements(a, ta):
-            b = (a[0], name)
+        for b, low, fixed in st.requirements(a, ta):
             tb = upgrades.get(b)
             if tb is None:
                 tb = run.get(b)
@@ -1059,8 +1073,8 @@ def legal_set(st: State, run: dict, rev: dict, upgrades: dict) -> bool:
 def reverse_requirements(st: State, run: dict) -> dict:
     rev: dict = {}
     for a, ta in run.items():
-        for name, low, fixed in st.requirements(a, ta):
-            rev.setdefault((a[0], name), []).append((a, low, fixed))
+        for b, low, fixed in st.requirements(a, ta):
+            rev.setdefault(b, []).append((a, low, fixed))
     return rev
 
 
@@ -1075,7 +1089,7 @@ class Planner:
 
     def __init__(self, st: State, day: int, slots: int):
         self.st, self.day, self.slots = st, day, slots
-        self.started = time.monotonic()
+        self.nodes = 0                  # joint search nodes used by this plan
         self.left = slots
         self.taken: set = set()         # (eco, package, version order) bundles taken
         self.U: dict = {}               # deployment id -> {package key: version order}
@@ -1084,21 +1098,23 @@ class Planner:
         self.order: list = []           # (deployment id, key) in insertion order
         self.hazard: dict = {}
         self.segments: dict = {}
-        self.cover_cache: dict = {}
+        kept = st.planning_cache()
+        self.cover_cache = kept.setdefault("cover", {})
+        self.cand_cache = kept.setdefault("candidates", {})
         self.exposed_cache: dict = {}
-        self.closing_cache: dict = {}
         self.fit_cache: dict = {}
         self.prefix_cache: dict = {}
-        self.cand_cache: dict = {}
         self.opened_cache: dict = {}
         # keys any release requires, or has requirements of: legality can depend on them
-        self.involved: set = set()
-        for key, by in st.releases.items():
-            for rel in by.values():
-                if rel[2]:
-                    self.involved.add(key)
-                    for r in rel[2]:
-                        self.involved.add((key[0], r["package"]))
+        self.involved = kept.get("involved")
+        if self.involved is None:
+            self.involved = kept["involved"] = set()
+            for key, by in st.releases.items():
+                for rel in by.values():
+                    if rel[2]:
+                        self.involved.add(key)
+                        for r in rel[2]:
+                            self.involved.add((key[0], r["package"]))
 
     # -- parts ------------------------------------------------------------------------
 
@@ -1136,10 +1152,10 @@ class Planner:
             self.cover_cache[(key, t)] = found
         return found
 
-    def candidates(self, key: tuple, running, whole: bool) -> list:
-        """[(order, text, covering ids)] released, not yanked and newer than `running`,
-        oldest first. Unless `whole`, only the newest version of each run of versions with the
-        same advisories (the others cannot differ for a package no requirement mentions)."""
+    def candidate_lists(self, key: tuple, whole: bool) -> tuple:
+        """([(order, text, covering ids)], [order]): released, not yanked versions, oldest
+        first. Unless `whole`, only the newest version of each run of versions with the same
+        advisories (the others cannot differ for a package no requirement mentions)."""
         found = self.cand_cache.get((key, whole))
         if found is None:
             st = self.st
@@ -1152,36 +1168,52 @@ class Planner:
                 else:
                     out.append(entry)
             found = self.cand_cache[(key, whole)] = (out, [e[0] for e in out])
-        out, orders = found
+        return found
+
+    def candidates(self, key: tuple, running, whole: bool) -> list:
+        """The candidates of `key` newer than `running` (everything when it is None)."""
+        out, orders = self.candidate_lists(key, whole)
         return out if running is None else out[bisect.bisect_right(orders, running):]
 
-    def closing(self, key: tuple, exposed: frozenset, running) -> list:
-        """The candidates of `key` newer than `running` that close one of the advisories."""
-        whole = key in self.involved
-        found = self.closing_cache.get((key, exposed, whole))
-        if found is None:
-            found = [e for e in self.candidates(key, None, whole)
-                     if any(a not in e[2] for a in exposed)]
-            self.closing_cache[(key, exposed, whole)] = found
-        orders = [e[0] for e in found]
-        return found[bisect.bisect_right(orders, running):]
+    def closing(self, key: tuple, exposed, running, wanted=None) -> list:
+        """The candidates of `key` newer than `running` that close one of the advisories in
+        `exposed`. With `wanted` ([(requiring key, introduced, fixed)] of what the deployment
+        runs), only those inside every range that running packages require of `key`."""
+        out, orders = self.candidate_lists(key, key in self.involved)
+        start, stop = bisect.bisect_right(orders, running), len(out)
+        for _, low, fixed in wanted or ():
+            if low is not None:
+                start = max(start, bisect.bisect_left(orders, low))
+            if fixed is not None:
+                stop = min(stop, bisect.bisect_left(orders, fixed))
+        return [e for e in out[start:stop] if any(a not in e[2] for a in exposed)]
 
     def some_legal(self, dep_id: str, key: tuple, closing: list) -> list:
-        """At most OPTIONS_PER_END legal candidates from each end of `closing` (the oldest and
-        the newest ones are the ones a plan wants); any one legal candidate keeps rule 4 met."""
-        low, high = [], []
-        i, j = 0, len(closing) - 1
-        while i <= j and (len(low) < OPTIONS_PER_END or len(high) < OPTIONS_PER_END):
-            if len(low) < OPTIONS_PER_END:
-                if self.fits(dep_id, key, closing[i][0]):
-                    low.append(closing[i])
-                i += 1
-            if i <= j and len(high) < OPTIONS_PER_END:
-                if self.fits(dep_id, key, closing[j][0]):
-                    high.append(closing[j])
-                j -= 1
-        out = {e[0]: e for e in low + high}
-        return [out[t] for t in sorted(out)]
+        """At most OPTIONS_PER_END candidates of `closing` from each end that the deployment's
+        own requirements allow (before the plan has any upgrade there): the oldest and the
+        newest ones are the ones a plan wants, and one legal candidate is enough for rule 4."""
+        run, cached, requirements = self.run[dep_id], self.st._requires, self.st.requirements
+        low, high, i, j = [], [], 0, len(closing) - 1
+        for side in (0, 1):
+            found = low if side == 0 else high
+            while i <= j and len(found) < OPTIONS_PER_END:
+                at = i if side == 0 else j
+                t = closing[at][0]
+                if side == 0:
+                    i += 1
+                else:
+                    j -= 1
+                needs = cached.get((key, t))
+                if needs is None:
+                    needs = requirements(key, t)
+                for b, lo, fixed in needs:
+                    tb = run.get(b)
+                    if tb is None or (lo is not None and tb < lo) \
+                            or (fixed is not None and tb >= fixed):
+                        break
+                else:
+                    found.append(closing[at])
+        return low + high[::-1]
 
     def window_open(self, dep_id: str) -> bool:
         dep = self.st.deployments[dep_id]
@@ -1251,12 +1283,12 @@ class Planner:
         stamp = self.stamp.get(dep_id, 0)
         if not stamp:       # nothing else in the plan for this deployment yet
             run = self.run[dep_id]
-            for name, low, fixed in self.st.requirements(key, t):
-                tb = run.get((key[0], name))
+            for b, low, fixed in self.st.requirements(key, t):
+                tb = run.get(b)
                 if tb is None or (low is not None and tb < low) \
                         or (fixed is not None and tb >= fixed):
                     return False
-            for a, low, fixed in self.rev[dep_id].get(key, ()):
+            for a, low, fixed in self.reverse(dep_id).get(key, ()):
                 if (low is not None and t < low) or (fixed is not None and t >= fixed):
                     return False
             return True
@@ -1265,7 +1297,7 @@ class Planner:
             return seen[1]
         union = dict(self.U.get(dep_id, ()))
         union[key] = t
-        ok = legal_set(self.st, self.run[dep_id], self.rev[dep_id], union)
+        ok = legal_set(self.st, self.run[dep_id], self.reverse(dep_id), union)
         self.fit_cache[(dep_id, key, t)] = (stamp, ok)
         return ok
 
@@ -1282,6 +1314,27 @@ class Planner:
 
     # -- the plan ---------------------------------------------------------------------
 
+    def prepare(self, dep_id: str) -> None:
+        """What the deployment runs now and how long until its next free window."""
+        st = self.st
+        self.run[dep_id] = {k: st.runs[k][dep_id] for k in st.deployments[dep_id]["packages"]}
+        self.gap_of[dep_id] = self.gap(dep_id)
+
+    def reverse(self, dep_id: str) -> dict:
+        """{package key: [(requiring key, introduced, fixed)]} the deployment's running
+        releases require of each package."""
+        found = self.rev.get(dep_id)
+        if found is None:
+            st = self.st
+            packages = st.dep_hist[dep_id][-1][4]
+            found = st._rev.get(packages)
+            if found is None:
+                if len(st._rev) > 20000:
+                    st._rev.clear()
+                found = st._rev[packages] = reverse_requirements(st, self.run[dep_id])
+            self.rev[dep_id] = found
+        return found
+
     def run_plan(self) -> list:
         st = self.st
         if self.slots <= 0:
@@ -1289,34 +1342,29 @@ class Planner:
         self.run: dict = {}
         self.rev: dict = {}
         self.gap_of: dict = {}
-        groups: dict = {}   # group id -> [pair]; a pair is [deployment id, key, options, done]
+        groups: dict = {}   # group id -> [pair]; a pair is [deployment id, key, options, done, bound]
         for dep_id in sorted(st.exposures):
             if not self.window_open(dep_id):
                 continue
-            if time.monotonic() - self.started > SETUP_DEADLINE:
-                break       # out of time: plan what has been looked at (never past 1 s)
-            dep = st.deployments[dep_id]
-            self.run[dep_id] = {k: vorder(k[0], text) for k, text in dep["packages"].items()}
-            self.rev[dep_id] = reverse_requirements(st, self.run[dep_id])
-            self.gap_of[dep_id] = self.gap(dep_id)
-            by_key: dict = {}
-            for advisory_id, e in st.exposures[dep_id].items():
-                by_key.setdefault(e["key"], {})[advisory_id] = e
-            for key in sorted(by_key):
-                options = {}
-                exposed = self.exposed(dep_id, key)
-                closing = self.closing(key, frozenset(exposed), self.run[dep_id][key])
-                legal_ones = [e for e in closing if self.fits(dep_id, key, e[0])] \
-                    if len(closing) <= 2 * OPTIONS_PER_END else \
-                    self.some_legal(dep_id, key, closing)
-                for t, text, cover in legal_ones:
-                    options[t] = (text, self.net(dep_id, key, t, cover), True)
-                if options:
-                    gid = (key[0], key[1], dep_id if key[0] == "plain" else "")
-                    groups.setdefault(gid, []).append([dep_id, key, options, False])
+            self.prepare(dep_id)
+            for key in sorted({e["key"] for e in st.exposures[dep_id].values()}):
+                bound = sum(loss for _, loss in self.exposed(dep_id, key).values())
+                gid = (key[0], key[1], dep_id if key[0] == "plain" else "")
+                groups.setdefault(gid, []).append([dep_id, key, None, False, bound])
         self.greedy(groups)
         self.joint()
         return self.finish()
+
+    def options(self, pair: list) -> dict:
+        """{version order: (text, worth, closes)} of the pair's single upgrades that close an
+        exposure and that rule 3 allows on their own: the oldest and the newest few."""
+        dep_id, key = pair[0], pair[1]
+        exposed = self.exposed(dep_id, key)
+        closing = self.closing(key, exposed, self.run[dep_id][key], self.reverse(dep_id).get(key))
+        legal_ones = [e for e in closing if self.fits(dep_id, key, e[0])] \
+            if len(closing) <= 2 * OPTIONS_PER_END else self.some_legal(dep_id, key, closing)
+        return {t: (text, self.net(dep_id, key, t, cover), True)
+                for t, text, cover in legal_ones}
 
     def best(self, groups: dict, gid: tuple, phase: int):
         """The best bundle of a group: (worth, version order, text, member pairs)."""
@@ -1325,6 +1373,8 @@ class Planner:
             if pair[3]:
                 continue
             dep_id, key = pair[0], pair[1]
+            if pair[2] is None:
+                pair[2] = self.options(pair)
             for t, (text, net, closes) in pair[2].items():
                 if not closes or (phase == 1 and net <= 0) or not self.fits(dep_id, key, t):
                     continue
@@ -1337,17 +1387,20 @@ class Planner:
         return tally[t][0], t, tally[t][1], tally[t][2]
 
     def greedy(self, groups: dict) -> None:
+        """Take bundles by worth. A group is first keyed by the most it could be worth (what
+        its exposures would cost until the next window) and looked at only when it comes up;
+        a plan that fills its slots never looks at most of the groups."""
         for phase in (1, 2):
-            heap = []
-            for gid in groups:
-                found = self.best(groups, gid, phase)
-                if found:
-                    heap.append((-found[0], gid))
+            heap = [(-sum(p[4] for p in pairs if not p[3]), gid)
+                    for gid, pairs in groups.items()]
             heapq.heapify(heap)
             while self.left > 0 and heap:
                 _, gid = heapq.heappop(heap)
                 found = self.best(groups, gid, phase)
                 if not found:
+                    continue
+                if heap and -found[0] > heap[0][0]:
+                    heapq.heappush(heap, (-found[0], gid))      # something may be worth more
                     continue
                 _, t, text, members = found
                 for pair in members:
@@ -1369,12 +1422,13 @@ class Planner:
             return
         st = self.st
         found: dict = {}        # deployment id -> (stamp, [(worth, set)])
+        # the deployments with the most to lose first, so a plan's work bound is spent there
+        deps = sorted(self.run, key=lambda d: (-sum(
+            loss for by in self.exposed_cache[d].values() for _, loss in by.values()), d))
         for phase in (1, 2):
             while self.left > 0:
                 best = None
-                for dep_id in sorted(self.run):
-                    if time.monotonic() - self.started > PLAN_DEADLINE:
-                        return
+                for dep_id in deps:
                     cached = found.get(dep_id)
                     if cached is None or cached[0] != self.stamp.get(dep_id, 0):
                         cached = (self.stamp.get(dep_id, 0), self.search(dep_id))
@@ -1397,7 +1451,7 @@ class Planner:
         and is legal together with the plan's upgrades there; those with the fewest upgrades
         found within the node budget and the free slots. A member is (key, order, text)."""
         st = self.st
-        run, rev, u0 = self.run[dep_id], self.rev[dep_id], self.U.get(dep_id, {})
+        run, rev, u0 = self.run[dep_id], self.reverse(dep_id), self.U.get(dep_id, {})
         versions: dict = {}
 
         def newer(key):
@@ -1405,13 +1459,18 @@ class Planner:
                 versions[key] = self.candidates(key, run[key], True)
             return versions[key]
 
-        seeds = []
-        for key in sorted({e["key"] for e in st.exposures[dep_id].values()}):
-            if key not in u0:
-                seeds += [(key, e[0]) for e in self.closing(
-                    key, frozenset(self.exposed(dep_id, key)), run[key])]
-        if not seeds:
+        if self.nodes >= PLAN_NODES:
             return []
+        keys = [k for k in sorted({e["key"] for e in st.exposures[dep_id].values()})
+                if k not in u0]
+        closers: dict = {}
+
+        def seeds_of(key):
+            """The versions of `key` that close one of the deployment's exposures on it."""
+            if key not in closers:
+                closers[key] = [(key, e[0]) for e in self.closing(
+                    key, self.exposed(dep_id, key), run[key])]
+            return closers[key]
         nodes = [0]
         results: list = []
 
@@ -1419,8 +1478,7 @@ class Planner:
             """The first requirement of `union` that fails: (unassigned package, wanted
             check) or False when it cannot be mended."""
             for a in sorted(union):
-                for name, low, fixed in st.requirements(a, union[a]):
-                    b = (a[0], name)
+                for b, low, fixed in st.requirements(a, union[a]):
                     tb = union.get(b, run.get(b))
                     if tb is None or (low is not None and tb < low) \
                             or (fixed is not None and tb >= fixed):
@@ -1436,9 +1494,10 @@ class Planner:
             return None
 
         def extend(assign: dict, spent: int, room: int, cost: int) -> None:
-            if nodes[0] >= SEARCH_NODES or time.monotonic() - self.started > PLAN_DEADLINE:
+            if nodes[0] >= SEARCH_NODES or self.nodes >= PLAN_NODES:
                 return
             nodes[0] += 1
+            self.nodes += 1
             union = {**u0, **assign}
             bad = violation(union)
             if bad is None:
@@ -1456,14 +1515,16 @@ class Planner:
                 options = []
                 for t, text, _ in newer(a):
                     ok = True
-                    for name, low, fixed in st.requirements(a, t):
-                        if (a[0], name) == b and ((low is not None and tb < low)
+                    for other, low, fixed in st.requirements(a, t):
+                        if other == b and ((low is not None and tb < low)
                                                   or (fixed is not None and tb >= fixed)):
                             ok = False
                     if ok:
                         options.append((t, text))
                 who = a
             for t, text in options:
+                if nodes[0] >= SEARCH_NODES or self.nodes >= PLAN_NODES:
+                    return
                 price = self.cost(who, t)
                 if cost + price > self.left:
                     continue
@@ -1472,14 +1533,17 @@ class Planner:
                 del assign[who]
 
         for room in range(MAX_EXTRA + 1):
-            for seed in seeds:
-                price = self.cost(*seed)
-                if price > self.left:
-                    continue
-                extend({seed[0]: seed[1]}, 0, room, price)
+            for key in keys:
+                for seed in seeds_of(key):
+                    if nodes[0] >= SEARCH_NODES or self.nodes >= PLAN_NODES:
+                        break
+                    price = self.cost(*seed)
+                    if price > self.left:
+                        continue
+                    extend({seed[0]: seed[1]}, 0, room, price)
             if results:
                 break
-            if nodes[0] >= SEARCH_NODES:
+            if nodes[0] >= SEARCH_NODES or self.nodes >= PLAN_NODES:
                 break
         out, seen = [], set()
         for assign in results:
@@ -1530,7 +1594,7 @@ class Planner:
                         or t in st.yanks.get(key, {}):
                     return dep_id
                 groups.add((dep_id,) + key if key[0] == "plain" else (key[0], key[1], t))
-            if not legal_set(st, self.run[dep_id], self.rev[dep_id], ups):
+            if not legal_set(st, self.run[dep_id], self.reverse(dep_id), ups):
                 return dep_id
         return "slots" if len(groups) > self.slots else None
 
