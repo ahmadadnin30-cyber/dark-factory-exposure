@@ -527,6 +527,68 @@ class State:
                 "fix_by": e["fix_by"], "exploited": a["exploited_day"] is not None,
                 "overdue": self.day > e["fix_by"]}
 
+    # -- the past -----------------------------------------------------------------------
+
+    def snapshot(self, dep_id: str, day: int) -> list:
+        """What the deployment looked like at the end of `day`: the last history entry made on
+        a day up to it, [day, criticality, windows, last_scan_day, packages]."""
+        entries = self.dep_hist[dep_id]
+        found = bisect.bisect_right(entries, day, key=lambda e: e[0]) - 1
+        return entries[max(found, 0)]
+
+    def deployment_view_at(self, dep_id: str, day: int) -> dict:
+        snap = self.snapshot(dep_id, day)
+        return {"deployment_id": dep_id, "team_id": self.deployments[dep_id]["team_id"],
+                "criticality": snap[1], "windows": list(snap[2]),
+                "packages": [{"ecosystem": e, "package": n, "version": t}
+                             for e, n, t in snap[4]],
+                "last_scan_day": snap[3]}
+
+    def exposures_at(self, dep_id: str, day: int, ecosystem=None) -> list:
+        """[(advisory id, exposure view)] open on the deployment at the end of `day`, in
+        advisory order."""
+        intervals = self.exp_hist.get(dep_id)
+        if not intervals:
+            return []
+        snap = self.snapshot(dep_id, day)
+        texts = {(e, n): t for e, n, t in snap[4]}
+        via = self.via_map(snap[4])
+        out = []
+        for advisory_id, opened, fix_by, closed in intervals:
+            if opened > day or (closed is not None and closed <= day):
+                continue
+            a = self.advisories[advisory_id]
+            if ecosystem is not None and a["ecosystem"] != ecosystem:
+                continue
+            key = (a["ecosystem"], a["package"])
+            out.append((advisory_id, {
+                "deployment_id": dep_id, "advisory_id": advisory_id,
+                "ecosystem": key[0], "package": key[1], "version": texts[key],
+                "via": list(via.get(key, ())), "opened_day": opened, "fix_by": fix_by,
+                "exploited": a["exploited_day"] is not None and a["exploited_day"] <= day,
+                "overdue": day > fix_by}))
+        out.sort(key=lambda row: row[0])
+        return out
+
+    def summary_at(self, day: int) -> dict:
+        opened = overdue = exploited = risk = 0
+        for dep_id, intervals in self.exp_hist.items():
+            crit = None
+            for advisory_id, since, fix_by, closed in intervals:
+                if since > day or (closed is not None and closed <= day):
+                    continue
+                if crit is None:
+                    crit = self.snapshot(dep_id, day)[1]
+                a = self.advisories[advisory_id]
+                late = day > fix_by
+                hot = a["exploited_day"] is not None and a["exploited_day"] <= day
+                opened += 1
+                overdue += late
+                exploited += hot
+                risk += crit * a["severity"] * (10 if hot else 1) * (5 if late else 1)
+        return {"day": day, "open_exposures": opened, "overdue": overdue,
+                "exploited_open": exploited, "risk": risk}
+
     def weight(self, dep_id: str, advisory_id: str, e: dict, day: int) -> int:
         a = self.advisories[advisory_id]
         exploited = a["exploited_day"] is not None and a["exploited_day"] <= day
@@ -547,15 +609,6 @@ class State:
     # -- export / import --------------------------------------------------------------
 
     def dump(self) -> dict:
-        sets: dict = {}
-
-        def interned(packages: tuple) -> int:
-            if packages not in sets:
-                sets[packages] = len(sets)
-            return sets[packages]
-
-        history = {dep_id: [[e[0], e[1], list(e[2]), e[3], interned(e[4])] for e in entries]
-                   for dep_id, entries in self.dep_hist.items()}
         return {
             "config": self.config,
             "tokens": {"current": self.current, "held": sorted(self.held)},
@@ -582,10 +635,54 @@ class State:
             "changes": self.changes,
             "token_log": self.token_log,
             "as_of_floor": self.as_of_floor,
-            "dep_hist": history,
-            "package_sets": [[list(p) for p in packages] for packages in sets],
+            "dep_hist": {dep_id: self.dump_history(entries)
+                         for dep_id, entries in self.dep_hist.items()},
             "exp_hist": self.exp_hist,
         }
+
+    @staticmethod
+    def dump_history(entries: list) -> list:
+        """[[day, criticality, windows, last_scan_day, packages]]: the first entry lists its
+        packages as [ecosystem, package, version]; a later one lists what changed since the
+        entry before ([.., null] for a package no longer run) or is null when nothing did."""
+        out = []
+        before: dict = {}
+        previous = None
+        for day, crit, windows, last, packages in entries:
+            if previous is None:
+                delta = [list(p) for p in packages]
+                before = {(e, n): t for e, n, t in packages}
+            elif packages is previous:
+                delta = None
+            else:
+                now = {(e, n): t for e, n, t in packages}
+                delta = [[e, n, t] for (e, n), t in now.items() if before.get((e, n)) != t] \
+                    + [[e, n, None] for (e, n) in before if (e, n) not in now] or None
+                before = now
+            previous = packages
+            out.append([day, crit, list(windows), last, delta])
+        return out
+
+    @staticmethod
+    def load_history(entries: list) -> list:
+        out = []
+        now: dict = {}
+        current: tuple = ()
+        for i, (day, crit, windows, last, delta) in enumerate(entries):
+            if i == 0:
+                if not isinstance(delta, list):
+                    raise ValueError("history")
+                now = {(e, n): t for e, n, t in delta}
+                current = tuple(sorted((e, n, t) for (e, n), t in now.items()))
+            elif delta is not None:
+                for e, n, t in delta:
+                    if t is None:
+                        now.pop((e, n))
+                    else:
+                        now[(e, n)] = t
+                current = tuple(sorted((e, n, t) for (e, n), t in now.items()))
+            out.append([day, crit, tuple(windows), last, current])
+        return out
 
     @staticmethod
     def from_v1(doc: dict) -> dict:
@@ -622,14 +719,9 @@ class State:
         days += [int(k) for k in doc["plans"]] + [e["opened_day"] for e in doc["exposures"]]
         floor = max(d for d in days if is_int(d))
         doc["as_of_floor"] = floor
-        sets: dict = {}
-        doc["dep_hist"] = {}
-        for dep_id, d in doc["deployments"].items():
-            packages = tuple(tuple(p) for p in d["packages"])
-            idx = sets.setdefault(packages, len(sets))
-            doc["dep_hist"][dep_id] = [[floor, d["criticality"], list(d["windows"]),
-                                        d["last_scan_day"], idx]]
-        doc["package_sets"] = [[list(p) for p in packages] for packages in sets]
+        doc["dep_hist"] = {dep_id: [[floor, d["criticality"], list(d["windows"]),
+                                     d["last_scan_day"], [list(p) for p in d["packages"]]]]
+                           for dep_id, d in doc["deployments"].items()}
         doc["exp_hist"] = {}
         for e in doc["exposures"]:
             doc["exp_hist"].setdefault(e["deployment_id"], []).append(
@@ -686,11 +778,8 @@ class State:
         for dep_id, d in st.deployments.items():
             for key, text in d["packages"].items():
                 st.runs.setdefault(key, {})[dep_id] = vorder(key[0], text)
-        sets = [tuple((eco, name, text) for eco, name, text in packages)
-                for packages in doc["package_sets"]]
         for dep_id, entries in doc["dep_hist"].items():
-            st.dep_hist[dep_id] = [[day, crit, tuple(windows), last, sets[idx]]
-                                   for day, crit, windows, last, idx in entries]
+            st.dep_hist[dep_id] = st.load_history(entries)
         for dep_id, intervals in doc["exp_hist"].items():
             st.exp_hist[dep_id] = [list(iv) for iv in intervals]
         open_now: dict = {}
@@ -1741,9 +1830,25 @@ class App:
             raise Refusal(404, "not_found", "no such deployment")
         return dep
 
+    def as_of(self, pairs):
+        """The `as_of` query parameter: None, or a day from the earliest the service can
+        answer for up to the highest accepted day (`422` otherwise)."""
+        values = [v for k, v in pairs if k == "as_of"]
+        if not values:
+            return None
+        text = values[0]
+        if len(values) > 1 or not (text.isascii() and text.isdigit()) or len(text) > 18 \
+                or not self.st.as_of_floor <= int(text) <= self.st.day:
+            raise invalid("as_of must be a day from the earliest answerable up to the "
+                          "highest accepted day")
+        return int(text)
+
     def do_deployment_get(self, caller, params, query, headers, raw):
         self.visible_deployment(caller, params[0])
-        return 200, {"deployment": self.st.deployment_view(params[0])}
+        day = self.as_of(parse_qsl(query, keep_blank_values=True))
+        if day is None:
+            return 200, {"deployment": self.st.deployment_view(params[0])}
+        return 200, {"deployment": self.st.deployment_view_at(params[0], day)}
 
     def do_advisory_get(self, caller, params, query, headers, raw):
         if params[0] not in self.st.advisories:
@@ -1751,17 +1856,20 @@ class App:
         return 200, {"advisory": self.st.advisory_view(params[0])}
 
     def do_summary(self, caller, params, query, headers, raw):
-        return 200, self.st.summary()
+        day = self.as_of(parse_qsl(query, keep_blank_values=True))
+        return 200, self.st.summary() if day is None else self.st.summary_at(day)
 
     def do_exposures(self, caller, params, query, headers, raw):
-        args = dict(parse_qsl(query, keep_blank_values=True))
+        pairs = parse_qsl(query, keep_blank_values=True)
+        args = dict(pairs)
         only = args.get("deployment_id")
         if only is not None:
             self.visible_deployment(caller, only)
         limit = 100
         if "limit" in args:
             text = args["limit"]
-            if not (text.isascii() and text.isdigit()) or not 1 <= int(text) <= 500:
+            if not (text.isascii() and text.isdigit()) or len(text) > 18 \
+                    or not 1 <= int(text) <= 500:
                 raise invalid("limit must be an integer from 1 to 500")
             limit = int(text)
         after = None
@@ -1773,12 +1881,15 @@ class App:
         ecosystem = args.get("ecosystem")
         if ecosystem is not None and ecosystem not in ECOSYSTEMS:
             raise invalid("unknown ecosystem")
+        day = self.as_of(pairs)
         st = self.st
+        team = caller[5:] if caller.startswith("team:") else None
+        if day is not None:
+            return 200, self.exposures_at(day, only, team, ecosystem, after, limit)
         order = st.order()
         start = bisect.bisect_right(order, after) if after else 0
         if only is not None:
             start = max(start, bisect.bisect_left(order, (only, "")))
-        team = caller[5:] if caller.startswith("team:") else None
         rows, more = [], False
         for i in range(start, len(order)):
             dep_id, advisory_id = order[i]
@@ -1795,6 +1906,28 @@ class App:
                 break
             rows.append(st.exposure_view(dep_id, advisory_id))
         return 200, {"exposures": rows, "has_more": more}
+
+    def exposures_at(self, day, only, team, ecosystem, after, limit) -> dict:
+        """GET /exposures as the fleet stood at the end of `day`."""
+        st = self.st
+        rows, more = [], False
+        for dep_id in sorted(st.exp_hist):
+            if only is not None and dep_id != only:
+                continue
+            if after is not None and dep_id < after[0]:
+                continue
+            if team is not None and st.deployments[dep_id]["team_id"] != team:
+                continue
+            for advisory_id, row in st.exposures_at(dep_id, day, ecosystem):
+                if after is not None and (dep_id, advisory_id) <= after:
+                    continue
+                if len(rows) == limit:
+                    more = True
+                    break
+                rows.append(row)
+            if more:
+                break
+        return {"exposures": rows, "has_more": more}
 
     # -- mutations ---------------------------------------------------------------------
 
